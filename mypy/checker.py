@@ -5087,7 +5087,6 @@ class TypeChecker(NodeVisitor[None], TypeCheckerSharedApi):
 
     def visit_if_stmt(self, s: IfStmt) -> None:
         """Type check an if statement."""
-        breakpoint()
         # This frame records the knowledge from previous if/elif clauses not being taken.
         # Fall-through to the original frame is handled explicitly in each block.
         with self.binder.frame_context(can_skip=False, conditional_frame=True, fall_through=0):
