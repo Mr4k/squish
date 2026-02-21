@@ -10,25 +10,30 @@ Note that this file does *not* contain all special-cased logic related to enums:
 we actually bake some of it directly in to the semantic analysis layer (see
 semanal_enum.py).
 """
-from typing import Iterable, Optional, Sequence, TypeVar, cast
-from typing_extensions import Final
+
+from __future__ import annotations
+
+from collections.abc import Iterable, Sequence
+from typing import TypeVar, cast
 
 import mypy.plugin  # To avoid circular imports.
-from mypy.types import Type, Instance, LiteralType, CallableType, ProperType, get_proper_type
-from mypy.typeops import make_simplified_union
-from mypy.nodes import TypeInfo
+from mypy.checker_shared import TypeCheckerSharedApi
+from mypy.nodes import TypeInfo, Var
 from mypy.subtypes import is_equivalent
-from mypy.semanal_enum import ENUM_BASES
+from mypy.typeops import fixup_partial_type, make_simplified_union
+from mypy.types import (
+    ELLIPSIS_TYPE_NAMES,
+    CallableType,
+    Instance,
+    LiteralType,
+    ProperType,
+    Type,
+    get_proper_type,
+    is_named_instance,
+)
 
-ENUM_NAME_ACCESS: Final = {"{}.name".format(prefix) for prefix in ENUM_BASES} | {
-    "{}._name_".format(prefix) for prefix in ENUM_BASES
-}
-ENUM_VALUE_ACCESS: Final = {"{}.value".format(prefix) for prefix in ENUM_BASES} | {
-    "{}._value_".format(prefix) for prefix in ENUM_BASES
-}
 
-
-def enum_name_callback(ctx: 'mypy.plugin.AttributeContext') -> Type:
+def enum_name_callback(ctx: mypy.plugin.AttributeContext) -> Type:
     """This plugin refines the 'name' attribute in enums to act as if
     they were declared to be final.
 
@@ -47,15 +52,15 @@ def enum_name_callback(ctx: 'mypy.plugin.AttributeContext') -> Type:
     if enum_field_name is None:
         return ctx.default_attr_type
     else:
-        str_type = ctx.api.named_generic_type('builtins.str', [])
+        str_type = ctx.api.named_generic_type("builtins.str", [])
         literal_type = LiteralType(enum_field_name, fallback=str_type)
         return str_type.copy_modified(last_known_value=literal_type)
 
 
-_T = TypeVar('_T')
+_T = TypeVar("_T")
 
 
-def _first(it: Iterable[_T]) -> Optional[_T]:
+def _first(it: Iterable[_T]) -> _T | None:
     """Return the first value from any iterable.
 
     Returns ``None`` if the iterable is empty.
@@ -66,8 +71,8 @@ def _first(it: Iterable[_T]) -> Optional[_T]:
 
 
 def _infer_value_type_with_auto_fallback(
-        ctx: 'mypy.plugin.AttributeContext',
-        proper_type: Optional[ProperType]) -> Optional[Type]:
+    ctx: mypy.plugin.AttributeContext, proper_type: ProperType | None
+) -> Type | None:
     """Figure out the type of an enum value accounting for `auto()`.
 
     This method is a no-op for a `None` proper_type and also in the case where
@@ -75,49 +80,84 @@ def _infer_value_type_with_auto_fallback(
     """
     if proper_type is None:
         return None
-    if not ((isinstance(proper_type, Instance) and
-            proper_type.type.fullname == 'enum.auto')):
+    proper_type = get_proper_type(fixup_partial_type(proper_type))
+    # Enums in stubs may have ... instead of actual values. If `_value_` is annotated
+    # (manually or inherited from IntEnum, for example), it is a more reasonable guess
+    # than literal ellipsis type.
+    if (
+        _is_defined_in_stub(ctx)
+        and isinstance(proper_type, Instance)
+        and proper_type.type.fullname in ELLIPSIS_TYPE_NAMES
+        and isinstance(ctx.type, Instance)
+    ):
+        value_type = ctx.type.type.get("_value_")
+        if value_type is not None and isinstance(var := value_type.node, Var):
+            return var.type
         return proper_type
-    assert isinstance(ctx.type, Instance), 'An incorrect ctx.type was passed.'
+    if not (isinstance(proper_type, Instance) and proper_type.type.fullname == "enum.auto"):
+        if is_named_instance(proper_type, "enum.member") and proper_type.args:
+            return proper_type.args[0]
+        return proper_type
+    assert isinstance(ctx.type, Instance), "An incorrect ctx.type was passed."
     info = ctx.type.type
     # Find the first _generate_next_value_ on the mro.  We need to know
     # if it is `Enum` because `Enum` types say that the return-value of
     # `_generate_next_value_` is `Any`.  In reality the default `auto()`
     # returns an `int` (presumably the `Any` in typeshed is to make it
     # easier to subclass and change the returned type).
-    type_with_gnv = _first(
-        ti for ti in info.mro if ti.names.get('_generate_next_value_'))
+    type_with_gnv = _first(ti for ti in info.mro if ti.names.get("_generate_next_value_"))
     if type_with_gnv is None:
         return ctx.default_attr_type
 
-    stnode = type_with_gnv.names['_generate_next_value_']
+    stnode = type_with_gnv.names["_generate_next_value_"]
 
     # This should be a `CallableType`
     node_type = get_proper_type(stnode.type)
     if isinstance(node_type, CallableType):
-        if type_with_gnv.fullname == 'enum.Enum':
-            int_type = ctx.api.named_generic_type('builtins.int', [])
+        if type_with_gnv.fullname == "enum.Enum":
+            int_type = ctx.api.named_generic_type("builtins.int", [])
             return int_type
         return get_proper_type(node_type.ret_type)
     return ctx.default_attr_type
 
 
+def _is_defined_in_stub(ctx: mypy.plugin.AttributeContext) -> bool:
+    assert isinstance(ctx.api, TypeCheckerSharedApi)
+    return isinstance(ctx.type, Instance) and ctx.api.is_defined_in_stub(ctx.type)
+
+
 def _implements_new(info: TypeInfo) -> bool:
     """Check whether __new__ comes from enum.Enum or was implemented in a
-    subclass. In the latter case, we must infer Any as long as mypy can't infer
+    subclass of enum.Enum. In the latter case, we must infer Any as long as mypy can't infer
     the type of _value_ from assignments in __new__.
+
+    If, however, __new__ comes from a user-defined class that is not an Enum subclass (i.e.
+    the data type) this is allowed, because we should in general infer that an enum entry's
+    value has that type.
     """
-    type_with_new = _first(
-        ti
-        for ti in info.mro
-        if ti.names.get('__new__') and not ti.fullname.startswith('builtins.')
-    )
+    type_with_new = _first(ti for ti in info.mro if ti.is_enum and ti.names.get("__new__"))
     if type_with_new is None:
         return False
-    return type_with_new.fullname not in ('enum.Enum', 'enum.IntEnum', 'enum.StrEnum')
+    return type_with_new.fullname not in ("enum.Enum", "enum.IntEnum", "enum.StrEnum")
 
 
-def enum_value_callback(ctx: 'mypy.plugin.AttributeContext') -> Type:
+def enum_member_callback(ctx: mypy.plugin.FunctionContext) -> Type:
+    """By default `member(1)` will be inferred as `member[int]`,
+    we want to improve the inference to be `Literal[1]` here."""
+    if ctx.arg_types and ctx.arg_types[0]:
+        arg = get_proper_type(ctx.arg_types[0][0])
+        proper_return = get_proper_type(ctx.default_return_type)
+        if (
+            isinstance(arg, Instance)
+            and arg.last_known_value
+            and isinstance(proper_return, Instance)
+            and len(proper_return.args) == 1
+        ):
+            return proper_return.copy_modified(args=[arg])
+    return ctx.default_return_type
+
+
+def enum_value_callback(ctx: mypy.plugin.AttributeContext) -> Type:
     """This plugin refines the 'value' attribute in enums to refer to
     the original underlying value. For example, suppose we have the
     following:
@@ -158,17 +198,20 @@ def enum_value_callback(ctx: 'mypy.plugin.AttributeContext') -> Type:
 
             stnodes = (info.get(name) for name in info.names)
 
-            # Enums _can_ have methods and instance attributes.
+            # Enums _can_ have methods, instance attributes, and `nonmember`s.
             # Omit methods and attributes created by assigning to self.*
             # for our value inference.
             node_types = (
                 get_proper_type(n.type) if n else None
                 for n in stnodes
-                if n is None or not n.implicit)
-            proper_types = list(
+                if n is None or not n.implicit
+            )
+            proper_types = [
                 _infer_value_type_with_auto_fallback(ctx, t)
                 for t in node_types
-                if t is None or not isinstance(t, CallableType))
+                if t is None
+                or (not isinstance(t, CallableType) and not is_named_instance(t, "enum.nonmember"))
+            ]
             underlying_type = _first(proper_types)
             if underlying_type is None:
                 return ctx.default_attr_type
@@ -179,7 +222,8 @@ def enum_value_callback(ctx: 'mypy.plugin.AttributeContext') -> Type:
             # See https://github.com/python/mypy/pull/9443
             all_same_value_type = all(
                 proper_type is not None and proper_type == underlying_type
-                for proper_type in proper_types)
+                for proper_type in proper_types
+            )
             if all_same_value_type:
                 if underlying_type is not None:
                     return underlying_type
@@ -200,7 +244,8 @@ def enum_value_callback(ctx: 'mypy.plugin.AttributeContext') -> Type:
             # Result will be `Literal[1] | Literal[2] | Literal[3]` for this case.
             all_equivalent_types = all(
                 proper_type is not None and is_equivalent(proper_type, underlying_type)
-                for proper_type in proper_types)
+                for proper_type in proper_types
+            )
             if all_equivalent_types:
                 return make_simplified_union(cast(Sequence[Type], proper_types))
         return ctx.default_attr_type
@@ -218,15 +263,14 @@ def enum_value_callback(ctx: 'mypy.plugin.AttributeContext') -> Type:
     if stnode is None:
         return ctx.default_attr_type
 
-    underlying_type = _infer_value_type_with_auto_fallback(
-        ctx, get_proper_type(stnode.type))
+    underlying_type = _infer_value_type_with_auto_fallback(ctx, get_proper_type(stnode.type))
     if underlying_type is None:
         return ctx.default_attr_type
 
     return underlying_type
 
 
-def _extract_underlying_field_name(typ: Type) -> Optional[str]:
+def _extract_underlying_field_name(typ: Type) -> str | None:
     """If the given type corresponds to some Enum instance, returns the
     original name of that enum. For example, if we receive in the type
     corresponding to 'SomeEnum.FOO', we return the string "SomeEnum.Foo".

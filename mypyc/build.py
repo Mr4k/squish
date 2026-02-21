@@ -18,54 +18,151 @@ to know at import-time whether it is using distutils or setuputils. We
 hackily decide based on whether setuptools has been imported already.
 """
 
-import sys
-import os.path
+from __future__ import annotations
+
 import hashlib
-import time
+import os.path
 import re
+import sys
+import time
+from collections.abc import Iterable
+from typing import TYPE_CHECKING, Any, NamedTuple, NoReturn, cast
 
-from typing import List, Tuple, Any, Optional, Dict, Union, Set, Iterable, cast
-from typing_extensions import TYPE_CHECKING, NoReturn, Type
-
-from mypy.main import process_options
-from mypy.errors import CompileError
-from mypy.options import Options
+import mypyc.build_setup  # noqa: F401
 from mypy.build import BuildSource
+from mypy.errors import CompileError
 from mypy.fscache import FileSystemCache
+from mypy.main import process_options
+from mypy.options import Options
 from mypy.util import write_junit_xml
-
+from mypyc.annotate import generate_annotated_html
+from mypyc.codegen import emitmodule
+from mypyc.common import IS_FREE_THREADED, RUNTIME_C_FILES, shared_lib_name
+from mypyc.errors import Errors
+from mypyc.ir.deps import SourceDep
+from mypyc.ir.pprint import format_modules
 from mypyc.namegen import exported_name
 from mypyc.options import CompilerOptions
-from mypyc.errors import Errors
-from mypyc.common import RUNTIME_C_FILES, shared_lib_name
-from mypyc.ir.pprint import format_modules
 
-from mypyc.codegen import emitmodule
 
-if TYPE_CHECKING:
-    from distutils.core import Extension  # noqa
+class ModDesc(NamedTuple):
+    module: str
+    c_files: list[str]
+    other_files: list[str]
+    include_dirs: list[str]
+
+
+LIBRT_MODULES = [
+    ModDesc("librt.internal", ["internal/librt_internal.c"], [], ["internal"]),
+    ModDesc("librt.strings", ["strings/librt_strings.c"], [], ["strings"]),
+    ModDesc(
+        "librt.base64",
+        [
+            "base64/librt_base64.c",
+            "base64/lib.c",
+            "base64/codec_choose.c",
+            "base64/tables/tables.c",
+            "base64/arch/generic/codec.c",
+            "base64/arch/ssse3/codec.c",
+            "base64/arch/sse41/codec.c",
+            "base64/arch/sse42/codec.c",
+            "base64/arch/avx/codec.c",
+            "base64/arch/avx2/codec.c",
+            "base64/arch/avx512/codec.c",
+            "base64/arch/neon32/codec.c",
+            "base64/arch/neon64/codec.c",
+        ],
+        [
+            "base64/arch/avx/enc_loop_asm.c",
+            "base64/arch/avx2/enc_loop.c",
+            "base64/arch/avx2/enc_loop_asm.c",
+            "base64/arch/avx2/enc_reshuffle.c",
+            "base64/arch/avx2/enc_translate.c",
+            "base64/arch/avx2/dec_loop.c",
+            "base64/arch/avx2/dec_reshuffle.c",
+            "base64/arch/generic/32/enc_loop.c",
+            "base64/arch/generic/64/enc_loop.c",
+            "base64/arch/generic/32/dec_loop.c",
+            "base64/arch/generic/enc_head.c",
+            "base64/arch/generic/enc_tail.c",
+            "base64/arch/generic/dec_head.c",
+            "base64/arch/generic/dec_tail.c",
+            "base64/arch/ssse3/dec_reshuffle.c",
+            "base64/arch/ssse3/dec_loop.c",
+            "base64/arch/ssse3/enc_loop_asm.c",
+            "base64/arch/ssse3/enc_translate.c",
+            "base64/arch/ssse3/enc_reshuffle.c",
+            "base64/arch/ssse3/enc_loop.c",
+            "base64/arch/neon64/dec_loop.c",
+            "base64/arch/neon64/enc_loop_asm.c",
+            "base64/codecs.h",
+            "base64/env.h",
+            "base64/lib_openmp.c",
+            "base64/tables/tables.h",
+            "base64/tables/table_dec_32bit.h",
+            "base64/tables/table_enc_12bit.h",
+        ],
+        ["base64"],
+    ),
+    ModDesc(
+        "librt.vecs",
+        [
+            "vecs/librt_vecs.c",
+            "vecs/vec_i64.c",
+            "vecs/vec_i32.c",
+            "vecs/vec_i16.c",
+            "vecs/vec_u8.c",
+            "vecs/vec_float.c",
+            "vecs/vec_bool.c",
+            "vecs/vec_t.c",
+            "vecs/vec_nested.c",
+        ],
+        ["vecs/librt_vecs.h", "vecs/vec_template.c"],
+        ["vecs"],
+    ),
+    ModDesc("librt.time", ["time/librt_time.c"], ["time/librt_time.h"], []),
+]
 
 try:
     # Import setuptools so that it monkey-patch overrides distutils
-    import setuptools  # type: ignore  # noqa
+    import setuptools
 except ImportError:
+    pass
+
+if TYPE_CHECKING:
     if sys.version_info >= (3, 12):
-        # Raise on Python 3.12, since distutils will go away forever
-        raise
-from distutils import sysconfig, ccompiler
+        from setuptools import Extension
+    else:
+        from distutils.core import Extension as _distutils_Extension
+        from typing import TypeAlias
+
+        from setuptools import Extension as _setuptools_Extension
+
+        Extension: TypeAlias = _setuptools_Extension | _distutils_Extension
+
+if sys.version_info >= (3, 12):
+    # From setuptools' monkeypatch
+    from distutils import ccompiler, sysconfig  # type: ignore[import-not-found]
+else:
+    from distutils import ccompiler, sysconfig
 
 
-def get_extension() -> Type['Extension']:
+def get_extension() -> type[Extension]:
     # We can work with either setuptools or distutils, and pick setuptools
     # if it has been imported.
-    use_setuptools = 'setuptools' in sys.modules
+    use_setuptools = "setuptools" in sys.modules
+    extension_class: type[Extension]
 
-    if not use_setuptools:
-        from distutils.core import Extension
+    if sys.version_info < (3, 12) and not use_setuptools:
+        import distutils.core
+
+        extension_class = distutils.core.Extension
     else:
-        from setuptools import Extension  # type: ignore  # noqa
+        if not use_setuptools:
+            sys.exit("error: setuptools not installed")
+        extension_class = setuptools.Extension
 
-    return Extension
+    return extension_class
 
 
 def setup_mypycify_vars() -> None:
@@ -73,13 +170,13 @@ def setup_mypycify_vars() -> None:
     # There has to be a better approach to this.
 
     # The vars can contain ints but we only work with str ones
-    vars = cast(Dict[str, str], sysconfig.get_config_vars())
-    if sys.platform == 'darwin':
+    vars = cast(dict[str, str], sysconfig.get_config_vars())
+    if sys.platform == "darwin":
         # Disable building 32-bit binaries, since we generate too much code
         # for a 32-bit Mach-O object. There has to be a better way to do this.
-        vars['LDSHARED'] = vars['LDSHARED'].replace('-arch i386', '')
-        vars['LDFLAGS'] = vars['LDFLAGS'].replace('-arch i386', '')
-        vars['CFLAGS'] = vars['CFLAGS'].replace('-arch i386', '')
+        vars["LDSHARED"] = vars["LDSHARED"].replace("-arch i386", "")
+        vars["LDFLAGS"] = vars["LDFLAGS"].replace("-arch i386", "")
+        vars["CFLAGS"] = vars["CFLAGS"].replace("-arch i386", "")
 
 
 def fail(message: str) -> NoReturn:
@@ -87,13 +184,30 @@ def fail(message: str) -> NoReturn:
     sys.exit(message)
 
 
-def get_mypy_config(mypy_options: List[str],
-                    only_compile_paths: Optional[Iterable[str]],
-                    compiler_options: CompilerOptions,
-                    fscache: Optional[FileSystemCache],
-                    ) -> Tuple[List[BuildSource], List[BuildSource], Options]:
+def emit_messages(options: Options, messages: list[str], dt: float, serious: bool = False) -> None:
+    # ... you know, just in case.
+    if options.junit_xml:
+        py_version = f"{options.python_version[0]}_{options.python_version[1]}"
+        write_junit_xml(
+            dt,
+            serious,
+            {None: messages} if messages else {},
+            options.junit_xml,
+            py_version,
+            options.platform,
+        )
+    if messages:
+        print("\n".join(messages))
+
+
+def get_mypy_config(
+    mypy_options: list[str],
+    only_compile_paths: Iterable[str] | None,
+    compiler_options: CompilerOptions,
+    fscache: FileSystemCache | None,
+) -> tuple[list[BuildSource], list[BuildSource], Options]:
     """Construct mypy BuildSources and Options from file and options lists"""
-    all_sources, options = process_options(mypy_options, fscache=fscache)
+    all_sources, options = process_options(mypy_options, fscache=fscache, mypyc=True)
     if only_compile_paths is not None:
         paths_set = set(only_compile_paths)
         mypyc_sources = [s for s in all_sources if s.path in paths_set]
@@ -101,8 +215,9 @@ def get_mypy_config(mypy_options: List[str],
         mypyc_sources = all_sources
 
     if compiler_options.separate:
-        mypyc_sources = [src for src in mypyc_sources
-                         if src.path and not src.path.endswith('__init__.py')]
+        mypyc_sources = [
+            src for src in mypyc_sources if src.path and not src.path.endswith("__init__.py")
+        ]
 
     if not mypyc_sources:
         return mypyc_sources, all_sources, options
@@ -112,9 +227,9 @@ def get_mypy_config(mypy_options: List[str],
     options.python_version = sys.version_info[:2]
 
     if options.python_version[0] == 2:
-        fail('Python 2 not supported')
+        fail("Python 2 not supported")
     if not options.strict_optional:
-        fail('Disabling strict optional checking not supported')
+        fail("Disabling strict optional checking not supported")
     options.show_traceback = True
     # Needed to get types for all AST nodes
     options.export_types = True
@@ -123,13 +238,14 @@ def get_mypy_config(mypy_options: List[str],
     options.preserve_asts = True
 
     for source in mypyc_sources:
-        options.per_module_options.setdefault(source.module, {})['mypyc'] = True
+        options.per_module_options.setdefault(source.module, {})["mypyc"] = True
 
     return mypyc_sources, all_sources, options
 
 
 def generate_c_extension_shim(
-        full_module_name: str, module_name: str, dir_name: str, group_name: str) -> str:
+    full_module_name: str, module_name: str, dir_name: str, group_name: str
+) -> str:
     """Create a C extension shim with a passthrough PyInit function.
 
     Arguments:
@@ -138,157 +254,165 @@ def generate_c_extension_shim(
         dir_name: the directory to place source code
         group_name: the name of the group
     """
-    cname = '%s.c' % full_module_name.replace('.', os.sep)
+    cname = "%s.c" % full_module_name.replace(".", os.sep)
     cpath = os.path.join(dir_name, cname)
+
+    if IS_FREE_THREADED:
+        # We use multi-phase init in free-threaded builds to enable free threading.
+        shim_name = "module_shim_no_gil_multiphase.tmpl"
+    else:
+        shim_name = "module_shim.tmpl"
 
     # We load the C extension shim template from a file.
     # (So that the file could be reused as a bazel template also.)
-    with open(os.path.join(include_dir(), 'module_shim.tmpl')) as f:
+    with open(os.path.join(include_dir(), shim_name)) as f:
         shim_template = f.read()
 
     write_file(
         cpath,
-        shim_template.format(modname=module_name,
-                             libname=shared_lib_name(group_name),
-                             full_modname=exported_name(full_module_name)))
+        shim_template.format(
+            modname=module_name,
+            libname=shared_lib_name(group_name),
+            full_modname=exported_name(full_module_name),
+        ),
+    )
 
     return cpath
 
 
-def group_name(modules: List[str]) -> str:
+def group_name(modules: list[str]) -> str:
     """Produce a probably unique name for a group from a list of module names."""
     if len(modules) == 1:
         return modules[0]
 
     h = hashlib.sha1()
-    h.update(','.join(modules).encode())
+    h.update(",".join(modules).encode())
     return h.hexdigest()[:20]
 
 
 def include_dir() -> str:
     """Find the path of the lib-rt dir that needs to be included"""
-    return os.path.join(os.path.abspath(os.path.dirname(__file__)), 'lib-rt')
+    return os.path.join(os.path.abspath(os.path.dirname(__file__)), "lib-rt")
 
 
-def generate_c(sources: List[BuildSource],
-               options: Options,
-               groups: emitmodule.Groups,
-               fscache: FileSystemCache,
-               compiler_options: CompilerOptions,
-               ) -> Tuple[List[List[Tuple[str, str]]], str]:
+def generate_c(
+    sources: list[BuildSource],
+    options: Options,
+    groups: emitmodule.Groups,
+    fscache: FileSystemCache,
+    compiler_options: CompilerOptions,
+) -> tuple[list[list[tuple[str, str]]], str, list[SourceDep]]:
     """Drive the actual core compilation step.
 
     The groups argument describes how modules are assigned to C
     extension modules. See the comments on the Groups type in
     mypyc.emitmodule for details.
 
-    Returns the C source code and (for debugging) the pretty printed IR.
+    Returns the C source code, (for debugging) the pretty printed IR, and list of SourceDeps.
     """
     t0 = time.time()
 
-    # Do the actual work now
-    serious = False
-    result = None
     try:
         result = emitmodule.parse_and_typecheck(
-            sources, options, compiler_options, groups, fscache)
-        messages = result.errors
+            sources, options, compiler_options, groups, fscache
+        )
     except CompileError as e:
-        messages = e.messages
-        if not e.use_stdout:
-            serious = True
-
-    t1 = time.time()
-    if compiler_options.verbose:
-        print("Parsed and typechecked in {:.3f}s".format(t1 - t0))
-
-    if not messages and result:
-        errors = Errors()
-        modules, ctext = emitmodule.compile_modules_to_c(
-            result, compiler_options=compiler_options, errors=errors, groups=groups)
-
-        if errors.num_errors:
-            messages.extend(errors.new_messages())
-
-    t2 = time.time()
-    if compiler_options.verbose:
-        print("Compiled to C in {:.3f}s".format(t2 - t1))
-
-    # ... you know, just in case.
-    if options.junit_xml:
-        py_version = "{}_{}".format(
-            options.python_version[0], options.python_version[1]
-        )
-        write_junit_xml(
-            t2 - t0, serious, messages, options.junit_xml, py_version, options.platform
-        )
-
-    if messages:
-        print("\n".join(messages))
+        emit_messages(options, e.messages, time.time() - t0, serious=(not e.use_stdout))
         sys.exit(1)
 
-    return ctext, '\n'.join(format_modules(modules))
+    t1 = time.time()
+    if result.errors:
+        emit_messages(options, result.errors, t1 - t0)
+        sys.exit(1)
+
+    if compiler_options.verbose:
+        print(f"Parsed and typechecked in {t1 - t0:.3f}s")
+
+    errors = Errors(options)
+    modules, ctext, mapper = emitmodule.compile_modules_to_c(
+        result, compiler_options=compiler_options, errors=errors, groups=groups
+    )
+    t2 = time.time()
+    emit_messages(options, errors.new_messages(), t2 - t1)
+    if errors.num_errors:
+        # No need to stop the build if only warnings were emitted.
+        sys.exit(1)
+
+    if compiler_options.verbose:
+        print(f"Compiled to C in {t2 - t1:.3f}s")
+
+    if options.mypyc_annotation_file:
+        generate_annotated_html(options.mypyc_annotation_file, result, modules, mapper)
+
+    # Collect SourceDep dependencies
+    source_deps = sorted(emitmodule.collect_source_dependencies(modules), key=lambda d: d.path)
+
+    return ctext, "\n".join(format_modules(modules)), source_deps
 
 
-def build_using_shared_lib(sources: List[BuildSource],
-                           group_name: str,
-                           cfiles: List[str],
-                           deps: List[str],
-                           build_dir: str,
-                           extra_compile_args: List[str],
-                           ) -> List['Extension']:
+def build_using_shared_lib(
+    sources: list[BuildSource],
+    group_name: str,
+    cfiles: list[str],
+    deps: list[str],
+    build_dir: str,
+    extra_compile_args: list[str],
+) -> list[Extension]:
     """Produce the list of extension modules when a shared library is needed.
 
-    This creates one shared library extension module that all of the
-    others import and then one shim extension module for each
-    module in the build, that simply calls an initialization function
+    This creates one shared library extension module that all the
+    others import, and one shim extension module for each
+    module in the build. Each shim simply calls an initialization function
     in the shared library.
 
-    The shared library (which lib_name is the name of) is a python
+    The shared library (which lib_name is the name of) is a Python
     extension module that exports the real initialization functions in
     Capsules stored in module attributes.
     """
-    extensions = [get_extension()(
-        shared_lib_name(group_name),
-        sources=cfiles,
-        include_dirs=[include_dir(), build_dir],
-        depends=deps,
-        extra_compile_args=extra_compile_args,
-    )]
+    extensions = [
+        get_extension()(
+            shared_lib_name(group_name),
+            sources=cfiles,
+            include_dirs=[include_dir(), build_dir],
+            depends=deps,
+            extra_compile_args=extra_compile_args,
+        )
+    ]
 
     for source in sources:
-        module_name = source.module.split('.')[-1]
+        module_name = source.module.split(".")[-1]
         shim_file = generate_c_extension_shim(source.module, module_name, build_dir, group_name)
 
         # We include the __init__ in the "module name" we stick in the Extension,
         # since this seems to be needed for it to end up in the right place.
         full_module_name = source.module
         assert source.path
-        if os.path.split(source.path)[1] == '__init__.py':
-            full_module_name += '.__init__'
-        extensions.append(get_extension()(
-            full_module_name,
-            sources=[shim_file],
-            extra_compile_args=extra_compile_args,
-        ))
+        if os.path.split(source.path)[1] == "__init__.py":
+            full_module_name += ".__init__"
+        extensions.append(
+            get_extension()(
+                full_module_name, sources=[shim_file], extra_compile_args=extra_compile_args
+            )
+        )
 
     return extensions
 
 
-def build_single_module(sources: List[BuildSource],
-                        cfiles: List[str],
-                        extra_compile_args: List[str],
-                        ) -> List['Extension']:
+def build_single_module(
+    sources: list[BuildSource], cfiles: list[str], extra_compile_args: list[str]
+) -> list[Extension]:
     """Produce the list of extension modules for a standalone extension.
 
     This contains just one module, since there is no need for a shared module.
     """
-    return [get_extension()(
-        sources[0].module,
-        sources=cfiles,
-        include_dirs=[include_dir()],
-        extra_compile_args=extra_compile_args,
-    )]
+    return [
+        get_extension()(
+            sources[0].module,
+            sources=cfiles,
+            include_dirs=[include_dir()],
+            extra_compile_args=extra_compile_args,
+        )
+    ]
 
 
 def write_file(path: str, contents: str) -> None:
@@ -300,15 +424,15 @@ def write_file(path: str, contents: str) -> None:
     """
     # We encode it ourselves and open the files as binary to avoid windows
     # newline translation
-    encoded_contents = contents.encode('utf-8')
+    encoded_contents = contents.encode("utf-8")
     try:
-        with open(path, 'rb') as f:
-            old_contents: Optional[bytes] = f.read()
-    except IOError:
+        with open(path, "rb") as f:
+            old_contents: bytes | None = f.read()
+    except OSError:
         old_contents = None
     if old_contents != encoded_contents:
         os.makedirs(os.path.dirname(path), exist_ok=True)
-        with open(path, 'wb') as g:
+        with open(path, "wb") as g:
             g.write(encoded_contents)
 
         # Fudge the mtime forward because otherwise when two builds happen close
@@ -320,9 +444,10 @@ def write_file(path: str, contents: str) -> None:
 
 
 def construct_groups(
-    sources: List[BuildSource],
-    separate: Union[bool, List[Tuple[List[str], Optional[str]]]],
+    sources: list[BuildSource],
+    separate: bool | list[tuple[list[str], str | None]],
     use_shared_lib: bool,
+    group_name_override: str | None,
 ) -> emitmodule.Groups:
     """Compute Groups given the input source list and separate configs.
 
@@ -352,13 +477,16 @@ def construct_groups(
     # Generate missing names
     for i, (group, name) in enumerate(groups):
         if use_shared_lib and not name:
-            name = group_name([source.module for source in group])
+            if group_name_override is not None:
+                name = group_name_override
+            else:
+                name = group_name([source.module for source in group])
         groups[i] = (group, name)
 
     return groups
 
 
-def get_header_deps(cfiles: List[Tuple[str, str]]) -> List[str]:
+def get_header_deps(cfiles: list[tuple[str, str]]) -> list[str]:
     """Find all the headers used by a group of cfiles.
 
     We do this by just regexping the source, which is a bit simpler than
@@ -367,7 +495,7 @@ def get_header_deps(cfiles: List[Tuple[str, str]]) -> List[str]:
     Arguments:
         cfiles: A list of (file name, file contents) pairs.
     """
-    headers: Set[str] = set()
+    headers: set[str] = set()
     for _, contents in cfiles:
         headers.update(re.findall(r'#include "(.*)"', contents))
 
@@ -375,71 +503,168 @@ def get_header_deps(cfiles: List[Tuple[str, str]]) -> List[str]:
 
 
 def mypyc_build(
-    paths: List[str],
+    paths: list[str],
     compiler_options: CompilerOptions,
     *,
-    separate: Union[bool, List[Tuple[List[str], Optional[str]]]] = False,
-    only_compile_paths: Optional[Iterable[str]] = None,
-    skip_cgen_input: Optional[Any] = None,
-    always_use_shared_lib: bool = False
-) -> Tuple[emitmodule.Groups, List[Tuple[List[str], List[str]]]]:
+    separate: bool | list[tuple[list[str], str | None]] = False,
+    only_compile_paths: Iterable[str] | None = None,
+    skip_cgen_input: tuple[list[list[tuple[str, str]]], list[str]] | None = None,
+    always_use_shared_lib: bool = False,
+) -> tuple[emitmodule.Groups, list[tuple[list[str], list[str]]], list[SourceDep]]:
     """Do the front and middle end of mypyc building, producing and writing out C source."""
     fscache = FileSystemCache()
     mypyc_sources, all_sources, options = get_mypy_config(
-        paths, only_compile_paths, compiler_options, fscache)
+        paths, only_compile_paths, compiler_options, fscache
+    )
 
     # We generate a shared lib if there are multiple modules or if any
     # of the modules are in package. (Because I didn't want to fuss
     # around with making the single module code handle packages.)
     use_shared_lib = (
         len(mypyc_sources) > 1
-        or any('.' in x.module for x in mypyc_sources)
+        or any("." in x.module for x in mypyc_sources)
         or always_use_shared_lib
     )
 
-    groups = construct_groups(mypyc_sources, separate, use_shared_lib)
+    groups = construct_groups(mypyc_sources, separate, use_shared_lib, compiler_options.group_name)
+
+    if compiler_options.group_name is not None:
+        assert len(groups) == 1, "If using custom group_name, only one group is expected"
 
     # We let the test harness just pass in the c file contents instead
     # so that it can do a corner-cutting version without full stubs.
+    source_deps: list[SourceDep] = []
     if not skip_cgen_input:
-        group_cfiles, ops_text = generate_c(all_sources, options, groups, fscache,
-                                            compiler_options=compiler_options)
+        group_cfiles, ops_text, source_deps = generate_c(
+            all_sources, options, groups, fscache, compiler_options=compiler_options
+        )
         # TODO: unique names?
-        write_file(os.path.join(compiler_options.target_dir, 'ops.txt'), ops_text)
+        write_file(os.path.join(compiler_options.target_dir, "ops.txt"), ops_text)
     else:
-        group_cfiles = skip_cgen_input
+        group_cfiles = skip_cgen_input[0]
+        source_deps = [SourceDep(d) for d in skip_cgen_input[1]]
 
     # Write out the generated C and collect the files for each group
     # Should this be here??
-    group_cfilenames: List[Tuple[List[str], List[str]]] = []
+    group_cfilenames: list[tuple[list[str], list[str]]] = []
     for cfiles in group_cfiles:
         cfilenames = []
         for cfile, ctext in cfiles:
             cfile = os.path.join(compiler_options.target_dir, cfile)
-            write_file(cfile, ctext)
-            if os.path.splitext(cfile)[1] == '.c':
+            if not options.mypyc_skip_c_generation:
+                write_file(cfile, ctext)
+            if os.path.splitext(cfile)[1] == ".c":
                 cfilenames.append(cfile)
 
         deps = [os.path.join(compiler_options.target_dir, dep) for dep in get_header_deps(cfiles)]
         group_cfilenames.append((cfilenames, deps))
 
-    return groups, group_cfilenames
+    return groups, group_cfilenames, source_deps
+
+
+def get_cflags(
+    *,
+    compiler_type: str | None = None,
+    opt_level: str = "3",
+    debug_level: str = "1",
+    multi_file: bool = False,
+    experimental_features: bool = False,
+    log_trace: bool = False,
+) -> list[str]:
+    """Get C compiler flags for the given configuration.
+
+    Args:
+        compiler_type: Compiler type, e.g. "unix" or "msvc". If None, detected automatically.
+        opt_level: Optimization level as string ("0", "1", "2", or "3").
+        debug_level: Debug level as string ("0", "1", "2", or "3").
+        multi_file: Whether multi-file compilation mode is enabled.
+        experimental_features: Whether experimental features are enabled.
+        log_trace: Whether trace logging is enabled.
+
+    Returns:
+        List of compiler flags.
+    """
+    if compiler_type is None:
+        compiler: Any = ccompiler.new_compiler()
+        sysconfig.customize_compiler(compiler)
+        compiler_type = compiler.compiler_type
+
+    cflags: list[str] = []
+    if compiler_type == "unix":
+        cflags += [
+            f"-O{opt_level}",
+            f"-g{debug_level}",
+            "-Werror",
+            "-Wno-unused-function",
+            "-Wno-unused-label",
+            "-Wno-unreachable-code",
+            "-Wno-unused-variable",
+            "-Wno-unused-command-line-argument",
+            "-Wno-unknown-warning-option",
+            "-Wno-unused-but-set-variable",
+            "-Wno-ignored-optimization-argument",
+            # Disables C Preprocessor (cpp) warnings
+            # See https://github.com/mypyc/mypyc/issues/956
+            "-Wno-cpp",
+        ]
+        if log_trace:
+            cflags.append("-DMYPYC_LOG_TRACE")
+        if experimental_features:
+            cflags.append("-DMYPYC_EXPERIMENTAL")
+        if opt_level == "0":
+            cflags.append("-UNDEBUG")
+    elif compiler_type == "msvc":
+        # msvc doesn't have levels, '/O2' is full and '/Od' is disable
+        if opt_level == "0":
+            opt_level = "d"
+            cflags.append("/UNDEBUG")
+        elif opt_level in ("1", "2", "3"):
+            opt_level = "2"
+        if debug_level == "0":
+            debug_level = "NONE"
+        elif debug_level == "1":
+            debug_level = "FASTLINK"
+        elif debug_level in ("2", "3"):
+            debug_level = "FULL"
+        cflags += [
+            f"/O{opt_level}",
+            f"/DEBUG:{debug_level}",
+            "/wd4102",  # unreferenced label
+            "/wd4101",  # unreferenced local variable
+            "/wd4146",  # negating unsigned int
+        ]
+        if multi_file:
+            # Disable whole program optimization in multi-file mode so
+            # that we actually get the compilation speed and memory
+            # use wins that multi-file mode is intended for.
+            cflags += ["/GL-", "/wd9025"]  # warning about overriding /GL
+        if log_trace:
+            cflags.append("/DMYPYC_LOG_TRACE")
+        if experimental_features:
+            cflags.append("/DMYPYC_EXPERIMENTAL")
+    return cflags
 
 
 def mypycify(
-    paths: List[str],
+    paths: list[str],
     *,
-    only_compile_paths: Optional[Iterable[str]] = None,
+    only_compile_paths: Iterable[str] | None = None,
     verbose: bool = False,
     opt_level: str = "3",
     debug_level: str = "1",
     strip_asserts: bool = False,
     multi_file: bool = False,
-    separate: Union[bool, List[Tuple[List[str], Optional[str]]]] = False,
-    skip_cgen_input: Optional[Any] = None,
-    target_dir: Optional[str] = None,
-    include_runtime_files: Optional[bool] = None
-) -> List['Extension']:
+    separate: bool | list[tuple[list[str], str | None]] = False,
+    skip_cgen_input: tuple[list[list[tuple[str, str]]], list[str]] | None = None,
+    target_dir: str | None = None,
+    include_runtime_files: bool | None = None,
+    strict_dunder_typing: bool = False,
+    group_name: str | None = None,
+    log_trace: bool = False,
+    depends_on_librt_internal: bool = False,
+    install_librt: bool = False,
+    experimental_features: bool = False,
+) -> list[Extension]:
     """Main entry point to building using mypyc.
 
     This produces a list of Extension objects that should be passed as the
@@ -464,7 +689,7 @@ def mypycify(
         separate: Should compiled modules be placed in separate extension modules.
                   If False, all modules are placed in a single shared library.
                   If True, every module is placed in its own library.
-                  Otherwise separate should be a list of
+                  Otherwise, separate should be a list of
                   (file name list, optional shared library name) pairs specifying
                   groups of files that should be placed in the same shared library
                   (while all other modules will be placed in its own library).
@@ -478,6 +703,25 @@ def mypycify(
                                should be directly #include'd instead of linked
                                separately in order to reduce compiler invocations.
                                Defaults to False in multi_file mode, True otherwise.
+        strict_dunder_typing: If True, force dunder methods to have the return type
+                              of the method strictly, which can lead to more
+                              optimization opportunities. Defaults to False.
+        group_name: If set, override the default group name derived from
+                    the hash of module names. This is used for the names of the
+                    output C files and the shared library. This is only supported
+                    if there is a single group. [Experimental]
+        log_trace: If True, compiled code writes a trace log of events in
+                   mypyc_trace.txt (derived from executed operations). This is
+                   useful for performance analysis, such as analyzing which
+                   primitive ops are used the most and on which lines.
+        depends_on_librt_internal: This is True only for mypy itself.
+        install_librt: If True, also build the librt extension modules. Normally,
+                       those are build and published on PyPI separately, but during
+                       tests, we want to use their development versions (i.e. from
+                       current commit).
+        experimental_features: Enable experimental features (install_librt=True is
+                               also needed if using experimental librt features). These
+                               have no backward compatibility guarantees!
     """
 
     # Figure out our configuration
@@ -488,10 +732,15 @@ def mypycify(
         separate=separate is not False,
         target_dir=target_dir,
         include_runtime_files=include_runtime_files,
+        strict_dunder_typing=strict_dunder_typing,
+        group_name=group_name,
+        log_trace=log_trace,
+        depends_on_librt_internal=depends_on_librt_internal,
+        experimental_features=experimental_features,
     )
 
     # Generate all the actual important C code
-    groups, group_cfilenames = mypyc_build(
+    groups, group_cfilenames, source_deps = mypyc_build(
         paths,
         only_compile_paths=only_compile_paths,
         compiler_options=compiler_options,
@@ -510,64 +759,72 @@ def mypycify(
 
     build_dir = compiler_options.target_dir
 
-    cflags: List[str] = []
-    if compiler.compiler_type == 'unix':
-        cflags += [
-            '-O{}'.format(opt_level),
-            '-g{}'.format(debug_level),
-            '-Werror', '-Wno-unused-function', '-Wno-unused-label',
-            '-Wno-unreachable-code', '-Wno-unused-variable',
-            '-Wno-unused-command-line-argument', '-Wno-unknown-warning-option',
-        ]
-        if 'gcc' in compiler.compiler[0] or 'gnu-cc' in compiler.compiler[0]:
-            # This flag is needed for gcc but does not exist on clang.
-            cflags += ['-Wno-unused-but-set-variable']
-    elif compiler.compiler_type == 'msvc':
-        # msvc doesn't have levels, '/O2' is full and '/Od' is disable
-        if opt_level == '0':
-            opt_level = 'd'
-        elif opt_level in ('1', '2', '3'):
-            opt_level = '2'
-        if debug_level == '0':
-            debug_level = "NONE"
-        elif debug_level == '1':
-            debug_level = "FASTLINK"
-        elif debug_level in ('2', '3'):
-            debug_level = "FULL"
-        cflags += [
-            '/O{}'.format(opt_level),
-            f'/DEBUG:{debug_level}',
-            '/wd4102',  # unreferenced label
-            '/wd4101',  # unreferenced local variable
-            '/wd4146',  # negating unsigned int
-        ]
-        if multi_file:
-            # Disable whole program optimization in multi-file mode so
-            # that we actually get the compilation speed and memory
-            # use wins that multi-file mode is intended for.
-            cflags += [
-                '/GL-',
-                '/wd9025',  # warning about overriding /GL
-            ]
+    cflags = get_cflags(
+        compiler_type=compiler.compiler_type,
+        opt_level=opt_level,
+        debug_level=debug_level,
+        multi_file=multi_file,
+        experimental_features=experimental_features,
+        log_trace=log_trace,
+    )
 
     # If configured to (defaults to yes in multi-file mode), copy the
     # runtime library in. Otherwise it just gets #included to save on
     # compiler invocations.
     shared_cfilenames = []
     if not compiler_options.include_runtime_files:
-        for name in RUNTIME_C_FILES:
+        # Collect all files to copy: runtime files + conditional source files
+        files_to_copy = list(RUNTIME_C_FILES)
+        for source_dep in source_deps:
+            files_to_copy.append(source_dep.path)
+            files_to_copy.append(source_dep.get_header())
+
+        # Copy all files
+        for name in files_to_copy:
             rt_file = os.path.join(build_dir, name)
-            with open(os.path.join(include_dir(), name), encoding='utf-8') as f:
+            with open(os.path.join(include_dir(), name), encoding="utf-8") as f:
                 write_file(rt_file, f.read())
-            shared_cfilenames.append(rt_file)
+            if name.endswith(".c"):
+                shared_cfilenames.append(rt_file)
 
     extensions = []
     for (group_sources, lib_name), (cfilenames, deps) in zip(groups, group_cfilenames):
         if lib_name:
-            extensions.extend(build_using_shared_lib(
-                group_sources, lib_name, cfilenames + shared_cfilenames, deps, build_dir, cflags))
+            extensions.extend(
+                build_using_shared_lib(
+                    group_sources,
+                    lib_name,
+                    cfilenames + shared_cfilenames,
+                    deps,
+                    build_dir,
+                    cflags,
+                )
+            )
         else:
-            extensions.extend(build_single_module(
-                group_sources, cfilenames + shared_cfilenames, cflags))
+            extensions.extend(
+                build_single_module(group_sources, cfilenames + shared_cfilenames, cflags)
+            )
+
+    if install_librt:
+        for name in RUNTIME_C_FILES:
+            rt_file = os.path.join(build_dir, name)
+            with open(os.path.join(include_dir(), name), encoding="utf-8") as f:
+                write_file(rt_file, f.read())
+        for mod, file_names, addit_files, includes in LIBRT_MODULES:
+            for file_name in file_names + addit_files:
+                rt_file = os.path.join(build_dir, file_name)
+                with open(os.path.join(include_dir(), file_name), encoding="utf-8") as f:
+                    write_file(rt_file, f.read())
+            extensions.append(
+                get_extension()(
+                    mod,
+                    sources=[
+                        os.path.join(build_dir, file) for file in file_names + RUNTIME_C_FILES
+                    ],
+                    include_dirs=[include_dir()]
+                    + [os.path.join(include_dir(), d) for d in includes],
+                    extra_compile_args=cflags,
+                )
+            )
 
     return extensions

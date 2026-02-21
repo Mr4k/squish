@@ -1,8 +1,9 @@
-from _typeshed import Self, StrPath
+from _typeshed import StrPath
+from typing_extensions import Self, TypeAlias
 
-_Label = tuple[int, str | None]
-_DFA = list[list[tuple[int, int]]]
-_DFAS = tuple[_DFA, dict[int, int]]
+_Label: TypeAlias = tuple[int, str | None]
+_DFA: TypeAlias = list[list[tuple[int, int]]]
+_DFAS: TypeAlias = tuple[_DFA, dict[int, int]]
 
 class Grammar:
     symbol2number: dict[str, int]
@@ -14,10 +15,9 @@ class Grammar:
     tokens: dict[int, int]
     symbol2label: dict[str, int]
     start: int
-    def __init__(self) -> None: ...
     def dump(self, filename: StrPath) -> None: ...
     def load(self, filename: StrPath) -> None: ...
-    def copy(self: Self) -> Self: ...
+    def copy(self) -> Self: ...
     def report(self) -> None: ...
 
 opmap_raw: str

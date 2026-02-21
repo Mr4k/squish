@@ -1,4 +1,7 @@
 """Mypy type checker command line tool."""
+
+from __future__ import annotations
+
 import os
 import sys
 import traceback
@@ -9,7 +12,7 @@ from mypy.util import FancyFormatter
 
 def console_entry() -> None:
     try:
-        main(None, sys.stdout, sys.stderr)
+        main()
         sys.stdout.flush()
         sys.stderr.flush()
     except BrokenPipeError:
@@ -28,7 +31,20 @@ def console_entry() -> None:
         sys.stdout.flush()
         sys.stderr.flush()
         sys.exit(2)
+    except Exception as e:
+        # Try reporting any uncaught error canonically, otherwise just flush the traceback.
+        try:
+            import mypy.errors
+
+            _, options = process_options(args=sys.argv[1:])
+            mypy.errors.report_internal_error(e, None, 0, None, options)
+        except Exception:
+            pass
+        sys.stdout.write(traceback.format_exc())
+        sys.stdout.flush()
+        sys.stderr.flush()
+        sys.exit(2)
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     console_entry()

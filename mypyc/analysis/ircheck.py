@@ -1,39 +1,101 @@
 """Utilities for checking that internal ir is valid and consistent."""
-from typing import List, Union, Set, Tuple
-from mypyc.ir.pprint import format_func
+
+from __future__ import annotations
+
+from mypyc.ir.func_ir import FUNC_STATICMETHOD, FuncIR
 from mypyc.ir.ops import (
-    OpVisitor, BasicBlock, Op, ControlOp, Goto, Branch, Return, Unreachable,
-    Assign, AssignMulti, LoadErrorValue, LoadLiteral, GetAttr, SetAttr, LoadStatic,
-    InitStatic, TupleGet, TupleSet, IncRef, DecRef, Call, MethodCall, Cast,
-    Box, Unbox, RaiseStandardError, CallC, Truncate, LoadGlobal, IntOp, ComparisonOp,
-    LoadMem, SetMem, GetElementPtr, LoadAddress, KeepAlive, Register, Integer,
-    BaseAssign
+    Assign,
+    AssignMulti,
+    BaseAssign,
+    BasicBlock,
+    Box,
+    Branch,
+    Call,
+    CallC,
+    Cast,
+    ComparisonOp,
+    ControlOp,
+    DecRef,
+    Extend,
+    Float,
+    FloatComparisonOp,
+    FloatNeg,
+    FloatOp,
+    GetAttr,
+    GetElement,
+    GetElementPtr,
+    Goto,
+    IncRef,
+    InitStatic,
+    Integer,
+    IntOp,
+    KeepAlive,
+    LoadAddress,
+    LoadErrorValue,
+    LoadGlobal,
+    LoadLiteral,
+    LoadMem,
+    LoadStatic,
+    MethodCall,
+    Op,
+    OpVisitor,
+    PrimitiveOp,
+    RaiseStandardError,
+    Register,
+    Return,
+    SetAttr,
+    SetElement,
+    SetMem,
+    Truncate,
+    TupleGet,
+    TupleSet,
+    Unborrow,
+    Unbox,
+    Undef,
+    Unreachable,
+    Value,
 )
+from mypyc.ir.pprint import format_func
 from mypyc.ir.rtypes import (
-    RType, RPrimitive, RUnion, is_object_rprimitive, RInstance, RArray,
-    int_rprimitive, list_rprimitive, dict_rprimitive, set_rprimitive,
-    range_rprimitive, str_rprimitive, bytes_rprimitive, tuple_rprimitive
+    KNOWN_NATIVE_TYPES,
+    RArray,
+    RInstance,
+    RPrimitive,
+    RType,
+    RUnion,
+    RVec,
+    bytes_rprimitive,
+    dict_rprimitive,
+    int_rprimitive,
+    is_c_py_ssize_t_rprimitive,
+    is_fixed_width_rtype,
+    is_float_rprimitive,
+    is_object_rprimitive,
+    is_pointer_rprimitive,
+    list_rprimitive,
+    pointer_rprimitive,
+    range_rprimitive,
+    set_rprimitive,
+    str_rprimitive,
+    tuple_rprimitive,
 )
-from mypyc.ir.func_ir import FuncIR, FUNC_STATICMETHOD
 
 
-class FnError(object):
-    def __init__(self, source: Union[Op, BasicBlock], desc: str) -> None:
+class FnError:
+    def __init__(self, source: Op | BasicBlock, desc: str) -> None:
         self.source = source
         self.desc = desc
 
     def __eq__(self, other: object) -> bool:
         return (
-            isinstance(other, FnError)
-            and self.source == other.source
-            and self.desc == other.desc
+            isinstance(other, FnError) and self.source == other.source and self.desc == other.desc
         )
 
     def __repr__(self) -> str:
         return f"FnError(source={self.source}, desc={self.desc})"
 
 
-def check_func_ir(fn: FuncIR) -> List[FnError]:
+def check_func_ir(fn: FuncIR) -> list[FnError]:
     """Applies validations to a given function ir and returns a list of errors found."""
     errors = []
 
@@ -42,27 +104,14 @@ def check_func_ir(fn: FuncIR) -> List[FnError]:
     for block in fn.blocks:
         if not block.terminated:
             errors.append(
-                FnError(
-                    source=block.ops[-1] if block.ops else block,
-                    desc="Block not terminated",
-                )
+                FnError(source=block.ops[-1] if block.ops else block, desc="Block not terminated")
             )
         for op in block.ops[:-1]:
             if isinstance(op, ControlOp):
-                errors.append(
-                    FnError(
-                        source=op,
-                        desc="Block has operations after control op",
-                    )
-                )
+                errors.append(FnError(source=op, desc="Block has operations after control op"))
 
             if op in op_set:
-                errors.append(
-                    FnError(
-                        source=op,
-                        desc="Func has a duplicate op",
-                    )
-                )
+                errors.append(FnError(source=op, desc="Func has a duplicate op"))
             op_set.add(op)
 
     errors.extend(check_op_sources_valid(fn))
@@ -86,28 +135,30 @@ def assert_func_ir_valid(fn: FuncIR) -> None:
     if errors:
         raise IrCheckException(
             "Internal error: Generated invalid IR: \n"
-            + "\n".join(format_func(fn, [(e.source, e.desc) for e in errors])),
+            + "\n".join(format_func(fn, [(e.source, e.desc) for e in errors]))
         )
 
 
-def check_op_sources_valid(fn: FuncIR) -> List[FnError]:
+def check_op_sources_valid(fn: FuncIR) -> list[FnError]:
     errors = []
-    valid_ops: Set[Op] = set()
-    valid_registers: Set[Register] = set()
+    valid_ops: set[Op] = set()
+    valid_registers: set[Register] = set()
 
     for block in fn.blocks:
         valid_ops.update(block.ops)
 
-        valid_registers.update(
-            [op.dest for op in block.ops if isinstance(op, BaseAssign)]
-        )
+        for op in block.ops:
+            if isinstance(op, BaseAssign):
+                valid_registers.add(op.dest)
+            elif isinstance(op, LoadAddress) and isinstance(op.src, Register):
+                valid_registers.add(op.src)
 
     valid_registers.update(fn.arg_regs)
 
     for block in fn.blocks:
         for op in block.ops:
             for source in op.sources():
-                if isinstance(source, Integer):
+                if isinstance(source, (Integer, Float, Undef)):
                     pass
                 elif isinstance(source, Op):
                     if source not in valid_ops:
@@ -121,26 +172,23 @@ def check_op_sources_valid(fn: FuncIR) -> List[FnError]:
                     if source not in valid_registers:
                         errors.append(
                             FnError(
-                                source=op,
-                                desc=f"Invalid op reference to register {source.name}",
+                                source=op, desc=f"Invalid op reference to register {source.name!r}"
                             )
                         )
 
     return errors
 
 
-disjoint_types = set(
-    [
-        int_rprimitive.name,
-        bytes_rprimitive.name,
-        str_rprimitive.name,
-        dict_rprimitive.name,
-        list_rprimitive.name,
-        set_rprimitive.name,
-        tuple_rprimitive.name,
-        range_rprimitive.name,
-    ]
-)
+disjoint_types = {
+    int_rprimitive.name,
+    bytes_rprimitive.name,
+    str_rprimitive.name,
+    dict_rprimitive.name,
+    list_rprimitive.name,
+    set_rprimitive.name,
+    tuple_rprimitive.name,
+    range_rprimitive.name,
+} | set(KNOWN_NATIVE_TYPES)
 
 
 def can_coerce_to(src: RType, dest: RType) -> bool:
@@ -157,7 +205,7 @@ def can_coerce_to(src: RType, dest: RType) -> bool:
             if src.name in disjoint_types and dest.name in disjoint_types:
                 return src.name == dest.name
             return src.size == dest.size
-        if isinstance(src, RInstance):
+        if isinstance(src, (RInstance, RVec)):
             return is_object_rprimitive(dest)
         if isinstance(src, RUnion):
             # IR doesn't have the ability to narrow unions based on
@@ -168,10 +216,33 @@ def can_coerce_to(src: RType, dest: RType) -> bool:
     return True
 
 
+def is_valid_ptr_displacement_type(rtype: RType) -> bool:
+    """Check if rtype is a valid displacement type for pointer arithmetic."""
+    if not (is_fixed_width_rtype(rtype) or is_c_py_ssize_t_rprimitive(rtype)):
+        return False
+    assert isinstance(rtype, RPrimitive)
+    return rtype.size == pointer_rprimitive.size
+
+
+def is_pointer_arithmetic(op: IntOp) -> bool:
+    """Check if op is add/subtract targeting pointer_rprimitive and integer of the same size."""
+    if op.op not in (IntOp.ADD, IntOp.SUB):
+        return False
+    if not is_pointer_rprimitive(op.type):
+        return False
+    left = op.lhs.type
+    right = op.rhs.type
+    if is_pointer_rprimitive(left):
+        return is_valid_ptr_displacement_type(right)
+    if is_pointer_rprimitive(right):
+        return is_valid_ptr_displacement_type(left)
+    return False
+
+
 class OpChecker(OpVisitor[None]):
     def __init__(self, parent_fn: FuncIR) -> None:
         self.parent_fn = parent_fn
-        self.errors: List[FnError] = []
+        self.errors: list[FnError] = []
 
     def fail(self, source: Op, desc: str) -> None:
         self.errors.append(FnError(source=source, desc=desc))
@@ -179,16 +250,29 @@ class OpChecker(OpVisitor[None]):
     def check_control_op_targets(self, op: ControlOp) -> None:
         for target in op.targets():
             if target not in self.parent_fn.blocks:
-                self.fail(
-                    source=op, desc=f"Invalid control operation target: {target.label}"
-                )
+                self.fail(source=op, desc=f"Invalid control operation target: {target.label}")
 
     def check_type_coercion(self, op: Op, src: RType, dest: RType) -> None:
         if not can_coerce_to(src, dest):
             self.fail(
-                source=op,
-                desc=f"Cannot coerce source type {src.name} to dest type {dest.name}",
+                source=op, desc=f"Cannot coerce source type {src.name} to dest type {dest.name}"
             )
+
+    def check_compatibility(self, op: Op, t: RType, s: RType) -> None:
+        if not can_coerce_to(t, s) or not can_coerce_to(s, t):
+            self.fail(source=op, desc=f"{t.name} and {s.name} are not compatible")
+
+    def expect_float(self, op: Op, v: Value) -> None:
+        if not is_float_rprimitive(v.type):
+            self.fail(op, f"Float expected (actual type is {v.type})")
+
+    def expect_non_float(self, op: Op, v: Value) -> None:
+        if is_float_rprimitive(v.type):
+            self.fail(op, "Float not expected")
+
+    def expect_primitive_type(self, op: Op, v: Value) -> None:
+        if not isinstance(v.type, RPrimitive):
+            self.fail(op, f"RPrimitive expected, got {type(v.type).__name__}")
 
     def visit_goto(self, op: Goto) -> None:
         self.check_control_op_targets(op)
@@ -218,16 +302,21 @@ class OpChecker(OpVisitor[None]):
         # has an error value.
         pass
 
-    def check_tuple_items_valid_literals(
-        self, op: LoadLiteral, t: Tuple[object, ...]
-    ) -> None:
+    def check_tuple_items_valid_literals(self, op: LoadLiteral, t: tuple[object, ...]) -> None:
         for x in t:
-            if x is not None and not isinstance(
-                x, (str, bytes, bool, int, float, complex, tuple)
-            ):
+            if x is not None and not isinstance(x, (str, bytes, bool, int, float, complex, tuple)):
                 self.fail(op, f"Invalid type for item of tuple literal: {type(x)})")
             if isinstance(x, tuple):
                 self.check_tuple_items_valid_literals(op, x)
+
+    def check_frozenset_items_valid_literals(self, op: LoadLiteral, s: frozenset[object]) -> None:
+        for x in s:
+            if x is None or isinstance(x, (str, bytes, bool, int, float, complex)):
+                pass
+            elif isinstance(x, tuple):
+                self.check_tuple_items_valid_literals(op, x)
+            else:
+                self.fail(op, f"Invalid type for item of frozenset literal: {type(x)})")
 
     def visit_load_literal(self, op: LoadLiteral) -> None:
         expected_type = None
@@ -239,8 +328,6 @@ class OpChecker(OpVisitor[None]):
             expected_type = "builtins.str"
         elif isinstance(op.value, bytes):
             expected_type = "builtins.bytes"
-        elif isinstance(op.value, bool):
-            expected_type = "builtins.object"
         elif isinstance(op.value, float):
             expected_type = "builtins.float"
         elif isinstance(op.value, complex):
@@ -248,6 +335,11 @@ class OpChecker(OpVisitor[None]):
         elif isinstance(op.value, tuple):
             expected_type = "builtins.tuple"
             self.check_tuple_items_valid_literals(op, op.value)
+        elif isinstance(op.value, frozenset):
+            # There's no frozenset_rprimitive type since it'd be pretty useless so we just pretend
+            # it's a set (when it's really a frozenset).
+            expected_type = "builtins.set"
+            self.check_frozenset_items_valid_literals(op, op.value)
 
         assert expected_type is not None, "Missed a case for LoadLiteral check"
 
@@ -325,17 +417,61 @@ class OpChecker(OpVisitor[None]):
     def visit_call_c(self, op: CallC) -> None:
         pass
 
+    def visit_primitive_op(self, op: PrimitiveOp) -> None:
+        pass
+
     def visit_truncate(self, op: Truncate) -> None:
+        pass
+
+    def visit_extend(self, op: Extend) -> None:
         pass
 
     def visit_load_global(self, op: LoadGlobal) -> None:
         pass
 
     def visit_int_op(self, op: IntOp) -> None:
-        pass
+        self.expect_primitive_type(op, op.lhs)
+        self.expect_primitive_type(op, op.rhs)
+        self.expect_non_float(op, op.lhs)
+        self.expect_non_float(op, op.rhs)
+        left = op.lhs.type
+        right = op.rhs.type
+        op_str = op.op_str[op.op]
+        if (
+            isinstance(left, RPrimitive)
+            and isinstance(right, RPrimitive)
+            and left.is_signed != right.is_signed
+            and (
+                op_str in ("+", "-", "*", "/", "%")
+                or (op_str not in ("<<", ">>") and left.size != right.size)
+            )
+            and not is_pointer_arithmetic(op)
+        ):
+            self.fail(op, f"Operand types have incompatible signs: {left}, {right}")
 
     def visit_comparison_op(self, op: ComparisonOp) -> None:
-        pass
+        self.check_compatibility(op, op.lhs.type, op.rhs.type)
+        self.expect_non_float(op, op.lhs)
+        self.expect_non_float(op, op.rhs)
+        left = op.lhs.type
+        right = op.rhs.type
+        if (
+            isinstance(left, RPrimitive)
+            and isinstance(right, RPrimitive)
+            and left.is_signed != right.is_signed
+        ):
+            self.fail(op, f"Operand types have incompatible signs: {left}, {right}")
+
+    def visit_float_op(self, op: FloatOp) -> None:
+        self.expect_float(op, op.lhs)
+        self.expect_float(op, op.rhs)
+
+    def visit_float_neg(self, op: FloatNeg) -> None:
+        self.expect_float(op, op.src)
+
+    def visit_float_comparison_op(self, op: FloatComparisonOp) -> None:
+        self.expect_float(op, op.lhs)
+        self.expect_float(op, op.rhs)
 
     def visit_load_mem(self, op: LoadMem) -> None:
         pass
@@ -343,11 +479,20 @@ class OpChecker(OpVisitor[None]):
     def visit_set_mem(self, op: SetMem) -> None:
         pass
 
+    def visit_get_element(self, op: GetElement) -> None:
+        pass
+
     def visit_get_element_ptr(self, op: GetElementPtr) -> None:
+        pass
+
+    def visit_set_element(self, op: SetElement) -> None:
         pass
 
     def visit_load_address(self, op: LoadAddress) -> None:
         pass
 
     def visit_keep_alive(self, op: KeepAlive) -> None:
+        pass
+
+    def visit_unborrow(self, op: Unborrow) -> None:
         pass

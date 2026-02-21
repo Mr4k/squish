@@ -1,4 +1,5 @@
-from typing import Any, Iterable, TypeVar
+from collections.abc import Iterable
+from typing import Any, Literal, TypeVar
 
 __all__ = ["NodeList", "EmptyNodeList", "StringTypes", "defproperty"]
 
@@ -7,11 +8,15 @@ _T = TypeVar("_T")
 StringTypes: tuple[type[str]]
 
 class NodeList(list[_T]):
-    length: int
+    __slots__ = ()
+    @property
+    def length(self) -> int: ...
     def item(self, index: int) -> _T | None: ...
 
-class EmptyNodeList(tuple[Any, ...]):
-    length: int
+class EmptyNodeList(tuple[()]):
+    __slots__ = ()
+    @property
+    def length(self) -> Literal[0]: ...
     def item(self, index: int) -> None: ...
     def __add__(self, other: Iterable[_T]) -> NodeList[_T]: ...  # type: ignore[override]
     def __radd__(self, other: Iterable[_T]) -> NodeList[_T]: ...

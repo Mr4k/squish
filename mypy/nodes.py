@@ -1,39 +1,99 @@
 """Abstract syntax tree node classes (i.e. parse tree)."""
 
+from __future__ import annotations
+
 import os
-from enum import Enum, unique
 from abc import abstractmethod
-from mypy.backports import OrderedDict
 from collections import defaultdict
+from collections.abc import Callable, Iterator, Sequence
+from enum import Enum, unique
 from typing import (
-    Any, TypeVar, List, Tuple, cast, Set, Dict, Union, Optional, Callable, Sequence, Iterator
+    TYPE_CHECKING,
+    Any,
+    Final,
+    Optional,
+    TypeAlias as _TypeAlias,
+    TypeGuard,
+    TypeVar,
+    Union,
+    cast,
 )
-from typing_extensions import DefaultDict, Final, TYPE_CHECKING, TypeAlias as _TypeAlias
+
+from librt.internal import (
+    read_float as read_float_bare,
+    read_int as read_int_bare,
+    read_str as read_str_bare,
+    write_int as write_int_bare,
+    write_str as write_str_bare,
+)
 from mypy_extensions import trait
 
 import mypy.strconv
-from mypy.util import short_type
-from mypy.visitor import NodeVisitor, StatementVisitor, ExpressionVisitor
-
-from mypy.bogus_type import Bogus
+from mypy.cache import (
+    DICT_STR_GEN,
+    DT_SPEC,
+    END_TAG,
+    LIST_GEN,
+    LIST_STR,
+    LITERAL_COMPLEX,
+    LITERAL_NONE,
+    ReadBuffer,
+    Tag,
+    WriteBuffer,
+    read_bool,
+    read_int,
+    read_int_list,
+    read_int_opt,
+    read_json,
+    read_literal,
+    read_str,
+    read_str_list,
+    read_str_opt,
+    read_str_opt_list,
+    read_tag,
+    write_bool,
+    write_int,
+    write_int_list,
+    write_int_opt,
+    write_json,
+    write_literal,
+    write_str,
+    write_str_list,
+    write_str_opt,
+    write_str_opt_list,
+    write_tag,
+)
+from mypy.options import Options
+from mypy.util import is_sunder, is_typeshed_file, short_type
+from mypy.visitor import ExpressionVisitor, NodeVisitor, StatementVisitor
 
 if TYPE_CHECKING:
     from mypy.patterns import Pattern
 
 
+@unique
+class NotParsed(Enum):
+    VALUE = "NotParsed"
+
+
 class Context:
     """Base type for objects that are valid as error message locations."""
-    __slots__ = ('line', 'column', 'end_line')
+
+    __slots__ = ("line", "column", "end_line", "end_column")
 
     def __init__(self, line: int = -1, column: int = -1) -> None:
         self.line = line
         self.column = column
-        self.end_line: Optional[int] = None
+        self.end_line: int | None = None
+        self.end_column: int | None = None
 
-    def set_line(self,
-                 target: Union['Context', int],
-                 column: Optional[int] = None,
-                 end_line: Optional[int] = None) -> None:
+    def set_line(
+        self,
+        target: Context | int,
+        column: int | None = None,
+        end_line: int | None = None,
+        end_column: int | None = None,
+    ) -> None:
         """If target is a node, pull line (and column) information
         into this node. If column is specified, this will override any column
         information coming from a node.
@@ -44,6 +104,7 @@ class Context:
             self.line = target.line
             self.column = target.column
             self.end_line = target.end_line
+            self.end_column = target.end_column
 
         if column is not None:
             self.column = column
@@ -51,13 +112,8 @@ class Context:
         if end_line is not None:
             self.end_line = end_line
 
-    def get_line(self) -> int:
-        """Don't use. Use x.line."""
-        return self.line
-
-    def get_column(self) -> int:
-        """Don't use. Use x.column."""
-        return self.column
+        if end_column is not None:
+            self.end_column = end_column
 
 
 if TYPE_CHECKING:
@@ -65,9 +121,9 @@ if TYPE_CHECKING:
     import mypy.types
 
 
-T = TypeVar('T')
+T = TypeVar("T")
 
-JsonDict: _TypeAlias = Dict[str, Any]
+JsonDict: _TypeAlias = dict[str, Any]
 
 
 # Symbol table node kinds
@@ -88,86 +144,64 @@ UNBOUND_IMPORTED: Final = 3
 REVEAL_TYPE: Final = 0
 REVEAL_LOCALS: Final = 1
 
-LITERAL_YES: Final = 2
-LITERAL_TYPE: Final = 1
-LITERAL_NO: Final = 0
+# Kinds of 'literal' expressions.
+#
+# Use the function mypy.literals.literal to calculate these.
+#
+# TODO: Can we make these less confusing?
+LITERAL_YES: Final = 2  # Value of expression known statically
+LITERAL_TYPE: Final = 1  # Type of expression can be narrowed (e.g. variable reference)
+LITERAL_NO: Final = 0  # None of the above
 
-node_kinds: Final = {
-    LDEF: 'Ldef',
-    GDEF: 'Gdef',
-    MDEF: 'Mdef',
-    UNBOUND_IMPORTED: 'UnboundImported',
-}
+node_kinds: Final = {LDEF: "Ldef", GDEF: "Gdef", MDEF: "Mdef", UNBOUND_IMPORTED: "UnboundImported"}
 inverse_node_kinds: Final = {_kind: _name for _name, _kind in node_kinds.items()}
 
 
 implicit_module_attrs: Final = {
-    '__name__': '__builtins__.str',
-    '__doc__': None,  # depends on Python version, see semanal.py
-    '__path__': None,  # depends on if the module is a package
-    '__file__': '__builtins__.str',
-    '__package__': '__builtins__.str',
-    '__annotations__': None,  # dict[str, Any] bounded in add_implicit_module_attrs()
+    "__name__": "__builtins__.str",
+    "__doc__": None,  # depends on Python version, see semanal.py
+    "__path__": None,  # depends on if the module is a package
+    "__file__": "__builtins__.str",
+    "__package__": "__builtins__.str",
+    "__annotations__": None,  # dict[str, Any] bounded in add_implicit_module_attrs()
+    "__spec__": None,  # importlib.machinery.ModuleSpec bounded in add_implicit_module_attrs()
 }
 
 
 # These aliases exist because built-in class objects are not subscriptable.
 # For example `list[int]` fails at runtime. Instead List[int] should be used.
 type_aliases: Final = {
-    'typing.List': 'builtins.list',
-    'typing.Dict': 'builtins.dict',
-    'typing.Set': 'builtins.set',
-    'typing.FrozenSet': 'builtins.frozenset',
-    'typing.ChainMap': 'collections.ChainMap',
-    'typing.Counter': 'collections.Counter',
-    'typing.DefaultDict': 'collections.defaultdict',
-    'typing.Deque': 'collections.deque',
-    'typing.OrderedDict': 'collections.OrderedDict',
+    "typing.List": "builtins.list",
+    "typing.Dict": "builtins.dict",
+    "typing.Set": "builtins.set",
+    "typing.FrozenSet": "builtins.frozenset",
+    "typing.ChainMap": "collections.ChainMap",
+    "typing.Counter": "collections.Counter",
+    "typing.DefaultDict": "collections.defaultdict",
+    "typing.Deque": "collections.deque",
+    "typing.OrderedDict": "collections.OrderedDict",
     # HACK: a lie in lieu of actual support for PEP 675
-    'typing.LiteralString': 'builtins.str',
+    "typing.LiteralString": "builtins.str",
 }
 
 # This keeps track of the oldest supported Python version where the corresponding
 # alias source is available.
-type_aliases_source_versions: Final = {
-    'typing.List': (2, 7),
-    'typing.Dict': (2, 7),
-    'typing.Set': (2, 7),
-    'typing.FrozenSet': (2, 7),
-    'typing.ChainMap': (3, 3),
-    'typing.Counter': (2, 7),
-    'typing.DefaultDict': (2, 7),
-    'typing.Deque': (2, 7),
-    'typing.OrderedDict': (3, 7),
-    'typing.LiteralString': (3, 11),
-}
+type_aliases_source_versions: Final = {"typing.LiteralString": (3, 11)}
 
 # This keeps track of aliases in `typing_extensions`, which we treat specially.
 typing_extensions_aliases: Final = {
     # See: https://github.com/python/mypy/issues/11528
-    'typing_extensions.OrderedDict': 'collections.OrderedDict',
+    "typing_extensions.OrderedDict": "collections.OrderedDict",
     # HACK: a lie in lieu of actual support for PEP 675
-    'typing_extensions.LiteralString': 'builtins.str',
+    "typing_extensions.LiteralString": "builtins.str",
 }
 
 reverse_builtin_aliases: Final = {
-    'builtins.list': 'typing.List',
-    'builtins.dict': 'typing.Dict',
-    'builtins.set': 'typing.Set',
-    'builtins.frozenset': 'typing.FrozenSet',
+    "builtins.list": "typing.List",
+    "builtins.dict": "typing.Dict",
+    "builtins.set": "typing.Set",
+    "builtins.frozenset": "typing.FrozenSet",
 }
-
-_nongen_builtins: Final = {"builtins.tuple": "typing.Tuple", "builtins.enumerate": ""}
-_nongen_builtins.update((name, alias) for alias, name in type_aliases.items())
-# Drop OrderedDict from this for backward compatibility
-del _nongen_builtins['collections.OrderedDict']
-# HACK: consequence of hackily treating LiteralString as an alias for str
-del _nongen_builtins['builtins.str']
-
-
-def get_nongen_builtins(python_version: Tuple[int, int]) -> Dict[str, str]:
-    # After 3.9 with pep585 generic builtins are allowed.
-    return _nongen_builtins if python_version < (3, 9) else {}
 
 
 RUNTIME_PROTOCOL_DECOS: Final = (
@@ -176,6 +210,8 @@ RUNTIME_PROTOCOL_DECOS: Final = (
     "typing_extensions.runtime_checkable",
 )
 
+LAMBDA_NAME: Final = "<lambda>"
+
 
 class Node(Context):
     """Common base class for all non-type parse tree nodes."""
@@ -183,13 +219,15 @@ class Node(Context):
     __slots__ = ()
 
     def __str__(self) -> str:
-        ans = self.accept(mypy.strconv.StrConv())
-        if ans is None:
-            return repr(self)
-        return ans
+        return self.accept(mypy.strconv.StrConv(options=Options()))
+
+    def str_with_options(self, options: Options) -> str:
+        a = self.accept(mypy.strconv.StrConv(options=options))
+        assert a
+        return a
 
     def accept(self, visitor: NodeVisitor[T]) -> T:
-        raise RuntimeError('Not implemented')
+        raise RuntimeError("Not implemented", type(self))
 
 
 @trait
@@ -199,7 +237,7 @@ class Statement(Node):
     __slots__ = ()
 
     def accept(self, visitor: StatementVisitor[T]) -> T:
-        raise RuntimeError('Not implemented')
+        raise RuntimeError("Not implemented", type(self))
 
 
 @trait
@@ -209,7 +247,7 @@ class Expression(Node):
     __slots__ = ()
 
     def accept(self, visitor: ExpressionVisitor[T]) -> T:
-        raise RuntimeError('Not implemented')
+        raise RuntimeError("Not implemented", type(self))
 
 
 class FakeExpression(Expression):
@@ -236,56 +274,86 @@ class SymbolNode(Node):
 
     @property
     @abstractmethod
-    def name(self) -> str: pass
+    def name(self) -> str:
+        pass
 
-    # fullname can often be None even though the type system
-    # disagrees. We mark this with Bogus to let mypyc know not to
-    # worry about it.
+    # Fully qualified name
     @property
     @abstractmethod
-    def fullname(self) -> Bogus[str]: pass
+    def fullname(self) -> str:
+        pass
 
     @abstractmethod
-    def serialize(self) -> JsonDict: pass
+    def serialize(self) -> JsonDict:
+        pass
 
     @classmethod
-    def deserialize(cls, data: JsonDict) -> 'SymbolNode':
-        classname = data['.class']
+    def deserialize(cls, data: JsonDict) -> SymbolNode:
+        classname = data[".class"]
         method = deserialize_map.get(classname)
         if method is not None:
             return method(data)
-        raise NotImplementedError('unexpected .class {}'.format(classname))
+        raise NotImplementedError(f"unexpected .class {classname}")
+
+    def write(self, data: WriteBuffer) -> None:
+        raise NotImplementedError(f"Cannot serialize {self.__class__.__name__} instance")
+
+    @classmethod
+    def read(cls, data: ReadBuffer) -> SymbolNode:
+        raise NotImplementedError(f"Cannot deserialize {cls.__name__} instance")
 
 
 # Items: fullname, related symbol table node, surrounding type (if any)
-Definition: _TypeAlias = Tuple[str, 'SymbolTableNode', Optional['TypeInfo']]
+Definition: _TypeAlias = tuple[str, "SymbolTableNode", Optional["TypeInfo"]]
 
 
 class MypyFile(SymbolNode):
     """The abstract syntax tree of a single source file."""
 
-    __slots__ = ('_fullname', 'path', 'defs', 'alias_deps',
-                 'is_bom', 'names', 'imports', 'ignored_lines', 'is_stub',
-                 'is_cache_skeleton', 'is_partial_stub_package', 'plugin_deps',
-                 'future_import_flags')
+    __slots__ = (
+        "_fullname",
+        "path",
+        "defs",
+        "alias_deps",
+        "module_refs",
+        "is_bom",
+        "names",
+        "imports",
+        "ignored_lines",
+        "skipped_lines",
+        "is_stub",
+        "is_cache_skeleton",
+        "is_partial_stub_package",
+        "plugin_deps",
+        "future_import_flags",
+        "_is_typeshed_file",
+    )
+
+    __match_args__ = ("name", "path", "defs")
 
     # Fully qualified module name
-    _fullname: Bogus[str]
+    _fullname: str
     # Path to the file (empty string if not known)
     path: str
     # Top-level definitions and statements
-    defs: List[Statement]
+    defs: list[Statement]
     # Type alias dependencies as mapping from target to set of alias full names
-    alias_deps: DefaultDict[str, Set[str]]
+    alias_deps: defaultdict[str, set[str]]
+    # The set of all dependencies (suppressed or not) that this module accesses, either
+    # directly or indirectly.
+    module_refs: set[str]
     # Is there a UTF-8 BOM at the start?
     is_bom: bool
-    names: "SymbolTable"
+    names: SymbolTable
     # All import nodes within the file (also ones within functions etc.)
-    imports: List["ImportBase"]
+    imports: list[ImportBase]
     # Lines on which to ignore certain errors when checking.
     # If the value is empty, ignore all errors; otherwise, the list contains all
     # error codes to ignore.
-    ignored_lines: Dict[int, List[str]]
+    ignored_lines: dict[int, list[str]]
+    # Lines that were skipped during semantic analysis e.g. due to ALWAYS_FALSE, MYPY_FALSE,
+    # or platform/version checks. Those lines would not be type-checked.
+    skipped_lines: set[int]
     # Is this file represented by a stub file (.pyi)?
     is_stub: bool
     # Is this loaded from the cache and thus missing the actual body of the file?
@@ -295,32 +363,39 @@ class MypyFile(SymbolNode):
     # module errors in addition to missing attribute errors.
     is_partial_stub_package: bool
     # Plugin-created dependencies
-    plugin_deps: Dict[str, Set[str]]
+    plugin_deps: dict[str, set[str]]
     # Future imports defined in this file. Populated during semantic analysis.
-    future_import_flags: Set[str]
+    future_import_flags: set[str]
+    _is_typeshed_file: bool | None
 
-    def __init__(self,
-                 defs: List[Statement],
-                 imports: List['ImportBase'],
-                 is_bom: bool = False,
-                 ignored_lines: Optional[Dict[int, List[str]]] = None) -> None:
+    def __init__(
+        self,
+        defs: list[Statement],
+        imports: list[ImportBase],
+        is_bom: bool = False,
+        ignored_lines: dict[int, list[str]] | None = None,
+    ) -> None:
         super().__init__()
         self.defs = defs
         self.line = 1  # Dummy line number
+        self.column = 0  # Dummy column
         self.imports = imports
         self.is_bom = is_bom
         self.alias_deps = defaultdict(set)
+        self.module_refs = set()
         self.plugin_deps = {}
         if ignored_lines:
             self.ignored_lines = ignored_lines
         else:
             self.ignored_lines = {}
+        self.skipped_lines = set()
 
-        self.path = ''
+        self.path = ""
         self.is_stub = False
         self.is_cache_skeleton = False
         self.is_partial_stub_package = False
         self.future_import_flags = set()
+        self._is_typeshed_file = None
 
     def local_definitions(self) -> Iterator[Definition]:
         """Return all definitions within the module (including nested).
@@ -331,49 +406,80 @@ class MypyFile(SymbolNode):
 
     @property
     def name(self) -> str:
-        return '' if not self._fullname else self._fullname.split('.')[-1]
+        return "" if not self._fullname else self._fullname.split(".")[-1]
 
     @property
-    def fullname(self) -> Bogus[str]:
+    def fullname(self) -> str:
         return self._fullname
 
     def accept(self, visitor: NodeVisitor[T]) -> T:
         return visitor.visit_mypy_file(self)
 
     def is_package_init_file(self) -> bool:
-        return len(self.path) != 0 and os.path.basename(self.path).startswith('__init__.')
+        return len(self.path) != 0 and os.path.basename(self.path).startswith("__init__.")
 
     def is_future_flag_set(self, flag: str) -> bool:
         return flag in self.future_import_flags
 
+    def is_typeshed_file(self, options: Options) -> bool:
+        # Cache result since this is called a lot
+        if self._is_typeshed_file is None:
+            self._is_typeshed_file = is_typeshed_file(options.abs_custom_typeshed_dir, self.path)
+        return self._is_typeshed_file
+
     def serialize(self) -> JsonDict:
-        return {'.class': 'MypyFile',
-                '_fullname': self._fullname,
-                'names': self.names.serialize(self._fullname),
-                'is_stub': self.is_stub,
-                'path': self.path,
-                'is_partial_stub_package': self.is_partial_stub_package,
-                'future_import_flags': list(self.future_import_flags),
-                }
+        return {
+            ".class": "MypyFile",
+            "_fullname": self._fullname,
+            "names": self.names.serialize(self._fullname),
+            "is_stub": self.is_stub,
+            "path": self.path,
+            "is_partial_stub_package": self.is_partial_stub_package,
+            "future_import_flags": sorted(self.future_import_flags),
+        }
 
     @classmethod
-    def deserialize(cls, data: JsonDict) -> 'MypyFile':
-        assert data['.class'] == 'MypyFile', data
+    def deserialize(cls, data: JsonDict) -> MypyFile:
+        assert data[".class"] == "MypyFile", data
         tree = MypyFile([], [])
-        tree._fullname = data['_fullname']
-        tree.names = SymbolTable.deserialize(data['names'])
-        tree.is_stub = data['is_stub']
-        tree.path = data['path']
-        tree.is_partial_stub_package = data['is_partial_stub_package']
+        tree._fullname = data["_fullname"]
+        tree.names = SymbolTable.deserialize(data["names"])
+        tree.is_stub = data["is_stub"]
+        tree.path = data["path"]
+        tree.is_partial_stub_package = data["is_partial_stub_package"]
         tree.is_cache_skeleton = True
-        tree.future_import_flags = set(data['future_import_flags'])
+        tree.future_import_flags = set(data["future_import_flags"])
+        return tree
+
+    def write(self, data: WriteBuffer) -> None:
+        write_tag(data, MYPY_FILE)
+        write_str(data, self._fullname)
+        self.names.write(data, self._fullname)
+        write_bool(data, self.is_stub)
+        write_str(data, self.path)
+        write_bool(data, self.is_partial_stub_package)
+        write_str_list(data, sorted(self.future_import_flags))
+        write_tag(data, END_TAG)
+
+    @classmethod
+    def read(cls, data: ReadBuffer) -> MypyFile:
+        assert read_tag(data) == MYPY_FILE
+        tree = MypyFile([], [])
+        tree._fullname = read_str(data)
+        tree.names = SymbolTable.read(data)
+        tree.is_stub = read_bool(data)
+        tree.path = read_str(data)
+        tree.is_partial_stub_package = read_bool(data)
+        tree.future_import_flags = set(read_str_list(data))
+        tree.is_cache_skeleton = True
+        assert read_tag(data) == END_TAG
         return tree
 
 
 class ImportBase(Statement):
     """Base class for all import statements."""
 
-    __slots__ = ('is_unreachable', 'is_top_level', 'is_mypy_only', 'assignments')
+    __slots__ = ("is_unreachable", "is_top_level", "is_mypy_only", "assignments")
 
     is_unreachable: bool  # Set by semanal.SemanticAnalyzerPass1 if inside `if False` etc.
     is_top_level: bool  # Ditto if outside any class or def
@@ -385,7 +491,7 @@ class ImportBase(Statement):
     #
     #     x = 1
     #     from m import x   <-- add assignment representing "x = m.x"
-    assignments: List["AssignmentStmt"]
+    assignments: list[AssignmentStmt]
 
     def __init__(self) -> None:
         super().__init__()
@@ -398,11 +504,13 @@ class ImportBase(Statement):
 class Import(ImportBase):
     """import m [as n]"""
 
-    __slots__ = ('ids',)
+    __slots__ = ("ids",)
 
-    ids: List[Tuple[str, Optional[str]]]  # (module id, as id)
+    __match_args__ = ("ids",)
 
-    def __init__(self, ids: List[Tuple[str, Optional[str]]]) -> None:
+    ids: list[tuple[str, str | None]]  # (module id, as id)
+
+    def __init__(self, ids: list[tuple[str, str | None]]) -> None:
         super().__init__()
         self.ids = ids
 
@@ -413,13 +521,15 @@ class Import(ImportBase):
 class ImportFrom(ImportBase):
     """from m import x [as y], ..."""
 
-    __slots__ = ('id', 'names', 'relative')
+    __slots__ = ("id", "names", "relative")
+
+    __match_args__ = ("id", "names", "relative")
 
     id: str
     relative: int
-    names: List[Tuple[str, Optional[str]]]  # Tuples (name, as name)
+    names: list[tuple[str, str | None]]  # Tuples (name, as name)
 
-    def __init__(self, id: str, relative: int, names: List[Tuple[str, Optional[str]]]) -> None:
+    def __init__(self, id: str, relative: int, names: list[tuple[str, str | None]]) -> None:
         super().__init__()
         self.id = id
         self.names = names
@@ -432,58 +542,20 @@ class ImportFrom(ImportBase):
 class ImportAll(ImportBase):
     """from m import *"""
 
-    __slots__ = ('id', 'relative', 'imported_names')
+    __slots__ = ("id", "relative")
+
+    __match_args__ = ("id", "relative")
 
     id: str
     relative: int
-    # NOTE: Only filled and used by old semantic analyzer.
-    imported_names: List[str]
 
     def __init__(self, id: str, relative: int) -> None:
         super().__init__()
         self.id = id
         self.relative = relative
-        self.imported_names = []
 
     def accept(self, visitor: StatementVisitor[T]) -> T:
         return visitor.visit_import_all(self)
-
-
-class ImportedName(SymbolNode):
-    """Indirect reference to a fullname stored in symbol table.
-
-    This node is not present in the original program as such. This is
-    just a temporary artifact in binding imported names. After semantic
-    analysis pass 2, these references should be replaced with direct
-    reference to a real AST node.
-
-    Note that this is neither a Statement nor an Expression so this
-    can't be visited.
-    """
-
-    __slots__ = ('target_fullname',)
-
-    def __init__(self, target_fullname: str) -> None:
-        super().__init__()
-        self.target_fullname = target_fullname
-
-    @property
-    def name(self) -> str:
-        return self.target_fullname.split('.')[-1]
-
-    @property
-    def fullname(self) -> str:
-        return self.target_fullname
-
-    def serialize(self) -> JsonDict:
-        assert False, "ImportedName leaked from semantic analysis"
-
-    @classmethod
-    def deserialize(cls, data: JsonDict) -> 'ImportedName':
-        assert False, "ImportedName should never be serialized"
-
-    def __str__(self) -> str:
-        return 'ImportedName(%s)' % self.target_fullname
 
 
 FUNCBASE_FLAGS: Final = ["is_property", "is_class", "is_static", "is_final"]
@@ -503,44 +575,59 @@ class FuncBase(Node):
     SymbolNode subclasses that are also FuncBase subclasses.
     """
 
-    __slots__ = ('type',
-                 'unanalyzed_type',
-                 'info',
-                 'is_property',
-                 'is_class',        # Uses "@classmethod" (explicit or implicit)
-                 'is_static',       # Uses "@staticmethod"
-                 'is_final',        # Uses "@final"
-                 '_fullname',
-                 )
+    __slots__ = (
+        "type",
+        "unanalyzed_type",
+        "info",
+        "is_property",
+        "is_class",  # Uses "@classmethod" (explicit or implicit)
+        "is_static",  # Uses "@staticmethod" (explicit or implicit)
+        "is_final",  # Uses "@final"
+        "is_explicit_override",  # Uses "@override"
+        "is_type_check_only",  # Uses "@type_check_only"
+        "_fullname",
+    )
 
     def __init__(self) -> None:
         super().__init__()
         # Type signature. This is usually CallableType or Overloaded, but it can be
         # something else for decorated functions.
-        self.type: Optional[mypy.types.ProperType] = None
+        self.type: mypy.types.ProperType | None = None
         # Original, not semantically analyzed type (used for reprocessing)
-        self.unanalyzed_type: Optional[mypy.types.ProperType] = None
+        self.unanalyzed_type: mypy.types.ProperType | None = None
         # If method, reference to TypeInfo
-        # TODO: Type should be Optional[TypeInfo]
         self.info = FUNC_NO_INFO
         self.is_property = False
         self.is_class = False
+        # Is this a `@staticmethod` (explicit or implicit)?
+        # Note: use has_self_or_cls_argument to check if there is `self` or `cls` argument
         self.is_static = False
         self.is_final = False
+        self.is_explicit_override = False
+        self.is_type_check_only = False
         # Name with module prefix
-        # TODO: Type should be Optional[str]
-        self._fullname = cast(Bogus[str], None)
+        self._fullname = ""
 
     @property
     @abstractmethod
-    def name(self) -> str: pass
+    def name(self) -> str:
+        pass
 
     @property
-    def fullname(self) -> Bogus[str]:
+    def fullname(self) -> str:
         return self._fullname
 
+    @property
+    def has_self_or_cls_argument(self) -> bool:
+        """If used as a method, does it have an argument for method binding (`self`, `cls`)?
 
-OverloadPart: _TypeAlias = Union['FuncDef', 'Decorator']
+        This is true for `__new__` even though `__new__` does not undergo method binding,
+        because we still usually assume that `cls` corresponds to the enclosing class.
+        """
+        return not self.is_static or self.name == "__new__"
+
+
+OverloadPart: _TypeAlias = Union["FuncDef", "Decorator"]
 
 
 class OverloadedFuncDef(FuncBase, SymbolNode, Statement):
@@ -553,20 +640,32 @@ class OverloadedFuncDef(FuncBase, SymbolNode, Statement):
     Overloaded variants must be consecutive in the source file.
     """
 
-    __slots__ = ('items', 'unanalyzed_items', 'impl')
+    __slots__ = (
+        "items",
+        "unanalyzed_items",
+        "impl",
+        "deprecated",
+        "setter_index",
+        "_is_trivial_self",
+    )
 
-    items: List[OverloadPart]
-    unanalyzed_items: List[OverloadPart]
-    impl: Optional[OverloadPart]
+    items: list[OverloadPart]
+    unanalyzed_items: list[OverloadPart]
+    impl: OverloadPart | None
+    deprecated: str | None
+    setter_index: int | None
 
-    def __init__(self, items: List['OverloadPart']) -> None:
+    def __init__(self, items: list[OverloadPart]) -> None:
         super().__init__()
         self.items = items
         self.unanalyzed_items = items.copy()
         self.impl = None
-        if len(items) > 0:
+        self.deprecated = None
+        self.setter_index = None
+        self._is_trivial_self: bool | None = None
+        if items:
+            # TODO: figure out how to reliably set end position (we don't know the impl here).
             self.set_line(items[0].line, items[0].column)
-        self.is_final = False
 
     @property
     def name(self) -> str:
@@ -577,50 +676,135 @@ class OverloadedFuncDef(FuncBase, SymbolNode, Statement):
             assert self.impl is not None
             return self.impl.name
 
+    @property
+    def is_trivial_self(self) -> bool:
+        """Check we can use bind_self() fast path for this overload.
+
+        This will return False if at least one overload:
+          * Has an explicit self annotation, or Self in signature.
+          * Has a non-trivial decorator.
+        """
+        if self._is_trivial_self is not None:
+            return self._is_trivial_self
+        for i, item in enumerate(self.items):
+            # Note: bare @property is removed in visit_decorator().
+            trivial = 1 if i > 0 or not self.is_property else 0
+            if isinstance(item, FuncDef):
+                if not item.is_trivial_self:
+                    self._is_trivial_self = False
+                    return False
+            elif len(item.decorators) > trivial or not item.func.is_trivial_self:
+                self._is_trivial_self = False
+                return False
+        self._is_trivial_self = True
+        return True
+
+    @property
+    def setter(self) -> Decorator:
+        # Do some consistency checks first.
+        first_item = self.items[0]
+        assert isinstance(first_item, Decorator)
+        assert first_item.var.is_settable_property
+        assert self.setter_index is not None
+        item = self.items[self.setter_index]
+        assert isinstance(item, Decorator)
+        return item
+
     def accept(self, visitor: StatementVisitor[T]) -> T:
         return visitor.visit_overloaded_func_def(self)
 
     def serialize(self) -> JsonDict:
-        return {'.class': 'OverloadedFuncDef',
-                'items': [i.serialize() for i in self.items],
-                'type': None if self.type is None else self.type.serialize(),
-                'fullname': self._fullname,
-                'impl': None if self.impl is None else self.impl.serialize(),
-                'flags': get_flags(self, FUNCBASE_FLAGS),
-                }
+        return {
+            ".class": "OverloadedFuncDef",
+            "items": [i.serialize() for i in self.items],
+            "type": None if self.type is None else self.type.serialize(),
+            "fullname": self._fullname,
+            "impl": None if self.impl is None else self.impl.serialize(),
+            "flags": get_flags(self, FUNCBASE_FLAGS),
+            "deprecated": self.deprecated,
+            "setter_index": self.setter_index,
+        }
 
     @classmethod
-    def deserialize(cls, data: JsonDict) -> 'OverloadedFuncDef':
-        assert data['.class'] == 'OverloadedFuncDef'
-        res = OverloadedFuncDef([
-            cast(OverloadPart, SymbolNode.deserialize(d))
-            for d in data['items']])
-        if data.get('impl') is not None:
-            res.impl = cast(OverloadPart, SymbolNode.deserialize(data['impl']))
+    def deserialize(cls, data: JsonDict) -> OverloadedFuncDef:
+        assert data[".class"] == "OverloadedFuncDef"
+        res = OverloadedFuncDef(
+            [cast(OverloadPart, SymbolNode.deserialize(d)) for d in data["items"]]
+        )
+        if data.get("impl") is not None:
+            res.impl = cast(OverloadPart, SymbolNode.deserialize(data["impl"]))
             # set line for empty overload items, as not set in __init__
             if len(res.items) > 0:
                 res.set_line(res.impl.line)
-        if data.get('type') is not None:
-            typ = mypy.types.deserialize_type(data['type'])
+        if data.get("type") is not None:
+            typ = mypy.types.deserialize_type(data["type"])
             assert isinstance(typ, mypy.types.ProperType)
             res.type = typ
-        res._fullname = data['fullname']
-        set_flags(res, data['flags'])
+        res._fullname = data["fullname"]
+        set_flags(res, data["flags"])
+        res.deprecated = data["deprecated"]
+        res.setter_index = data["setter_index"]
         # NOTE: res.info will be set in the fixup phase.
         return res
+
+    def write(self, data: WriteBuffer) -> None:
+        write_tag(data, OVERLOADED_FUNC_DEF)
+        write_tag(data, LIST_GEN)
+        write_int_bare(data, len(self.items))
+        for item in self.items:
+            item.write(data)
+        mypy.types.write_type_opt(data, self.type)
+        write_str(data, self._fullname)
+        if self.impl is None:
+            write_tag(data, LITERAL_NONE)
+        else:
+            self.impl.write(data)
+        write_flags(data, self, FUNCBASE_FLAGS)
+        write_str_opt(data, self.deprecated)
+        write_int_opt(data, self.setter_index)
+        write_tag(data, END_TAG)
+
+    @classmethod
+    def read(cls, data: ReadBuffer) -> OverloadedFuncDef:
+        assert read_tag(data) == LIST_GEN
+        res = OverloadedFuncDef([read_overload_part(data) for _ in range(read_int_bare(data))])
+        typ = mypy.types.read_type_opt(data)
+        if typ is not None:
+            assert isinstance(typ, mypy.types.ProperType)
+            res.type = typ
+        res._fullname = read_str(data)
+        tag = read_tag(data)
+        if tag != LITERAL_NONE:
+            res.impl = read_overload_part(data, tag)
+            # set line for empty overload items, as not set in __init__
+            if len(res.items) > 0:
+                res.set_line(res.impl.line)
+        read_flags(data, res, FUNCBASE_FLAGS)
+        res.deprecated = read_str_opt(data)
+        res.setter_index = read_int_opt(data)
+        # NOTE: res.info will be set in the fixup phase.
+        assert read_tag(data) == END_TAG
+        return res
+
+    def is_dynamic(self) -> bool:
+        return all(item.is_dynamic() for item in self.items)
 
 
 class Argument(Node):
     """A single argument in a FuncItem."""
 
-    __slots__ = ('variable', 'type_annotation', 'initializer', 'kind', 'pos_only')
+    __slots__ = ("variable", "type_annotation", "initializer", "kind", "pos_only")
 
-    def __init__(self,
-                 variable: 'Var',
-                 type_annotation: 'Optional[mypy.types.Type]',
-                 initializer: Optional[Expression],
-                 kind: 'ArgKind',
-                 pos_only: bool = False) -> None:
+    __match_args__ = ("variable", "type_annotation", "initializer", "kind", "pos_only")
+
+    def __init__(
+        self,
+        variable: Var,
+        type_annotation: mypy.types.Type | None,
+        initializer: Expression | None,
+        kind: ArgKind,
+        pos_only: bool = False,
+    ) -> None:
         super().__init__()
         self.variable = variable
         self.type_annotation = type_annotation
@@ -628,56 +812,91 @@ class Argument(Node):
         self.kind = kind  # must be an ARG_* constant
         self.pos_only = pos_only
 
-    def set_line(self,
-                 target: Union[Context, int],
-                 column: Optional[int] = None,
-                 end_line: Optional[int] = None) -> None:
-        super().set_line(target, column, end_line)
+    def set_line(
+        self,
+        target: Context | int,
+        column: int | None = None,
+        end_line: int | None = None,
+        end_column: int | None = None,
+    ) -> None:
+        super().set_line(target, column, end_line, end_column)
 
         if self.initializer and self.initializer.line < 0:
-            self.initializer.set_line(self.line, self.column, self.end_line)
+            self.initializer.set_line(self.line, self.column, self.end_line, self.end_column)
 
-        self.variable.set_line(self.line, self.column, self.end_line)
+        self.variable.set_line(self.line, self.column, self.end_line, self.end_column)
+
+
+# These specify the kind of a TypeParam
+TYPE_VAR_KIND: Final = 0
+PARAM_SPEC_KIND: Final = 1
+TYPE_VAR_TUPLE_KIND: Final = 2
+
+
+class TypeParam:
+    __slots__ = ("name", "kind", "upper_bound", "values", "default")
+
+    def __init__(
+        self,
+        name: str,
+        kind: int,
+        upper_bound: mypy.types.Type | None,
+        values: list[mypy.types.Type],
+        default: mypy.types.Type | None,
+    ) -> None:
+        self.name = name
+        self.kind = kind
+        self.upper_bound = upper_bound
+        self.values = values
+        self.default = default
 
 
 FUNCITEM_FLAGS: Final = FUNCBASE_FLAGS + [
-    'is_overload', 'is_generator', 'is_coroutine', 'is_async_generator',
-    'is_awaitable_coroutine',
+    "is_overload",
+    "is_generator",
+    "is_coroutine",
+    "is_async_generator",
+    "is_awaitable_coroutine",
 ]
 
 
 class FuncItem(FuncBase):
     """Base class for nodes usable as overloaded function items."""
 
-    __slots__ = ('arguments',  # Note that can be None if deserialized (type is a lie!)
-                 'arg_names',  # Names of arguments
-                 'arg_kinds',  # Kinds of arguments
-                 'min_args',  # Minimum number of arguments
-                 'max_pos',  # Maximum number of positional arguments, -1 if no explicit
-                             # limit (*args not included)
-                 'body',  # Body of the function
-                 'is_overload',  # Is this an overload variant of function with more than
-                                 # one overload variant?
-                 'is_generator',  # Contains a yield statement?
-                 'is_coroutine',  # Defined using 'async def' syntax?
-                 'is_async_generator',  # Is an async def generator?
-                 'is_awaitable_coroutine',  # Decorated with '@{typing,asyncio}.coroutine'?
-                 'expanded',  # Variants of function with type variables with values expanded
-                 )
+    __slots__ = (
+        "arguments",  # Note that can be unset if deserialized (type is a lie!)
+        "arg_names",  # Names of arguments
+        "arg_kinds",  # Kinds of arguments
+        "min_args",  # Minimum number of arguments
+        "max_pos",  # Maximum number of positional arguments, -1 if no explicit
+        # limit (*args not included)
+        "type_args",  # New-style type parameters (PEP 695)
+        "body",  # Body of the function
+        "is_overload",  # Is this an overload variant of function with more than
+        # one overload variant?
+        "is_generator",  # Contains a yield statement?
+        "is_coroutine",  # Defined using 'async def' syntax?
+        "is_async_generator",  # Is an async def generator?
+        "is_awaitable_coroutine",  # Decorated with '@{typing,asyncio}.coroutine'?
+        "expanded",  # Variants of function with type variables with values expanded
+    )
 
-    __deletable__ = ('arguments', 'max_pos', 'min_args')
+    __deletable__ = ("arguments", "max_pos", "min_args")
 
-    def __init__(self,
-                 arguments: List[Argument],
-                 body: 'Block',
-                 typ: 'Optional[mypy.types.FunctionLike]' = None) -> None:
+    def __init__(
+        self,
+        arguments: list[Argument] | None = None,
+        body: Block | None = None,
+        typ: mypy.types.FunctionLike | None = None,
+        type_args: list[TypeParam] | None = None,
+    ) -> None:
         super().__init__()
-        self.arguments = arguments
-        self.arg_names = [None if arg.pos_only else arg.variable.name for arg in arguments]
-        self.arg_kinds: List[ArgKind] = [arg.kind for arg in self.arguments]
-        self.max_pos: int = (
-            self.arg_kinds.count(ARG_POS) + self.arg_kinds.count(ARG_OPT))
-        self.body: 'Block' = body
+        self.arguments = arguments or []
+        self.arg_names = [None if arg.pos_only else arg.variable.name for arg in self.arguments]
+        self.arg_kinds: list[ArgKind] = [arg.kind for arg in self.arguments]
+        self.max_pos: int = self.arg_kinds.count(ARG_POS) + self.arg_kinds.count(ARG_OPT)
+        self.type_args: list[TypeParam] | None = type_args
+        self.body: Block = body or Block([])
         self.type = typ
         self.unanalyzed_type = typ
         self.is_overload: bool = False
@@ -685,7 +904,7 @@ class FuncItem(FuncBase):
         self.is_coroutine: bool = False
         self.is_async_generator: bool = False
         self.is_awaitable_coroutine: bool = False
-        self.expanded: List[FuncItem] = []
+        self.expanded: list[FuncItem] = []
 
         self.min_args = 0
         for i in range(len(self.arguments)):
@@ -695,21 +914,24 @@ class FuncItem(FuncBase):
     def max_fixed_argc(self) -> int:
         return self.max_pos
 
-    def set_line(self,
-                 target: Union[Context, int],
-                 column: Optional[int] = None,
-                 end_line: Optional[int] = None) -> None:
-        super().set_line(target, column, end_line)
-        for arg in self.arguments:
-            arg.set_line(self.line, self.column, self.end_line)
-
     def is_dynamic(self) -> bool:
         return self.type is None
 
 
 FUNCDEF_FLAGS: Final = FUNCITEM_FLAGS + [
-    'is_decorated', 'is_conditional', 'is_abstract',
+    "is_decorated",
+    "is_conditional",
+    "is_trivial_body",
+    "is_trivial_self",
+    "is_mypy_only",
 ]
+
+# Abstract status of a function
+NOT_ABSTRACT: Final = 0
+# Explicitly abstract (with @abstractmethod or overload without implementation)
+IS_ABSTRACT: Final = 1
+# Implicitly abstract: used for functions with trivial bodies defined in Protocols
+IMPLICITLY_ABSTRACT: Final = 2
 
 
 class FuncDef(FuncItem, SymbolNode, Statement):
@@ -718,26 +940,61 @@ class FuncDef(FuncItem, SymbolNode, Statement):
     This is a non-lambda function defined using 'def'.
     """
 
-    __slots__ = ('_name',
-                 'is_decorated',
-                 'is_conditional',
-                 'is_abstract',
-                 'original_def',
-                 )
+    __slots__ = (
+        "_name",
+        "is_decorated",
+        "is_conditional",
+        "abstract_status",
+        "original_def",
+        "is_trivial_body",
+        "is_trivial_self",
+        "has_self_attr_def",
+        "is_mypy_only",
+        # Present only when a function is decorated with @typing.dataclass_transform or similar
+        "dataclass_transform_spec",
+        "docstring",
+        "deprecated",
+        "original_first_arg",
+    )
 
-    def __init__(self,
-                 name: str,              # Function name
-                 arguments: List[Argument],
-                 body: 'Block',
-                 typ: 'Optional[mypy.types.FunctionLike]' = None) -> None:
-        super().__init__(arguments, body, typ)
+    __match_args__ = ("name", "arguments", "type", "body")
+
+    # Note that all __init__ args must have default values
+    def __init__(
+        self,
+        name: str = "",  # Function name
+        arguments: list[Argument] | None = None,
+        body: Block | None = None,
+        typ: mypy.types.FunctionLike | None = None,
+        type_args: list[TypeParam] | None = None,
+    ) -> None:
+        super().__init__(arguments, body, typ, type_args)
         self._name = name
         self.is_decorated = False
         self.is_conditional = False  # Defined conditionally (within block)?
-        self.is_abstract = False
-        self.is_final = False
+        self.abstract_status = NOT_ABSTRACT
+        # Is this an abstract method with trivial body?
+        # Such methods can't be called via super().
+        self.is_trivial_body = False
         # Original conditional definition
-        self.original_def: Union[None, FuncDef, Var, Decorator] = None
+        self.original_def: None | FuncDef | Var | Decorator = None
+        # Definitions that appear in if TYPE_CHECKING are marked with this flag.
+        self.is_mypy_only = False
+        self.dataclass_transform_spec: DataclassTransformSpec | None = None
+        self.docstring: str | None = None
+        self.deprecated: str | None = None
+        # This is used to simplify bind_self() logic in trivial cases (which are
+        # the majority). In cases where self is not annotated and there are no Self
+        # in the signature we can simply drop the first argument.
+        self.is_trivial_self = False
+        # Keep track of functions where self attributes are defined.
+        self.has_self_attr_def = False
+        # This is needed because for positional-only arguments the name is set to None,
+        # but we sometimes still want to show it in error messages.
+        if arguments:
+            self.original_first_arg: str | None = arguments[0].variable.name
+        else:
+            self.original_first_arg = None
 
     @property
     def name(self) -> str:
@@ -753,41 +1010,108 @@ class FuncDef(FuncItem, SymbolNode, Statement):
         # TODO: After a FuncDef is deserialized, the only time we use `arg_names`
         # and `arg_kinds` is when `type` is None and we need to infer a type. Can
         # we store the inferred type ahead of time?
-        return {'.class': 'FuncDef',
-                'name': self._name,
-                'fullname': self._fullname,
-                'arg_names': self.arg_names,
-                'arg_kinds': [int(x.value) for x in self.arg_kinds],
-                'type': None if self.type is None else self.type.serialize(),
-                'flags': get_flags(self, FUNCDEF_FLAGS),
-                # TODO: Do we need expanded, original_def?
-                }
+        return {
+            ".class": "FuncDef",
+            "name": self._name,
+            "fullname": self._fullname,
+            "arg_names": self.arg_names,
+            "arg_kinds": [int(x.value) for x in self.arg_kinds],
+            "type": None if self.type is None else self.type.serialize(),
+            "flags": get_flags(self, FUNCDEF_FLAGS),
+            "abstract_status": self.abstract_status,
+            # TODO: Do we need expanded, original_def?
+            "dataclass_transform_spec": (
+                None
+                if self.dataclass_transform_spec is None
+                else self.dataclass_transform_spec.serialize()
+            ),
+            "deprecated": self.deprecated,
+            "original_first_arg": self.original_first_arg,
+        }
 
     @classmethod
-    def deserialize(cls, data: JsonDict) -> 'FuncDef':
-        assert data['.class'] == 'FuncDef'
+    def deserialize(cls, data: JsonDict) -> FuncDef:
+        assert data[".class"] == "FuncDef"
         body = Block([])
-        ret = FuncDef(data['name'],
-                      [],
-                      body,
-                      (None if data['type'] is None
-                       else cast(mypy.types.FunctionLike,
-                                 mypy.types.deserialize_type(data['type']))))
-        ret._fullname = data['fullname']
-        set_flags(ret, data['flags'])
+        ret = FuncDef(
+            data["name"],
+            [],
+            body,
+            (
+                None
+                if data["type"] is None
+                else cast(mypy.types.FunctionLike, mypy.types.deserialize_type(data["type"]))
+            ),
+        )
+        ret._fullname = data["fullname"]
+        set_flags(ret, data["flags"])
         # NOTE: ret.info is set in the fixup phase.
-        ret.arg_names = data['arg_names']
-        ret.arg_kinds = [ArgKind(x) for x in data['arg_kinds']]
+        ret.arg_names = data["arg_names"]
+        ret.original_first_arg = data.get("original_first_arg")
+        ret.arg_kinds = [ARG_KINDS[x] for x in data["arg_kinds"]]
+        ret.abstract_status = data["abstract_status"]
+        ret.dataclass_transform_spec = (
+            DataclassTransformSpec.deserialize(data["dataclass_transform_spec"])
+            if data["dataclass_transform_spec"] is not None
+            else None
+        )
+        ret.deprecated = data["deprecated"]
         # Leave these uninitialized so that future uses will trigger an error
         del ret.arguments
         del ret.max_pos
         del ret.min_args
         return ret
 
+    def write(self, data: WriteBuffer) -> None:
+        write_tag(data, FUNC_DEF)
+        write_str(data, self._name)
+        mypy.types.write_type_opt(data, self.type)
+        write_str(data, self._fullname)
+        write_flags(data, self, FUNCDEF_FLAGS)
+        write_str_opt_list(data, self.arg_names)
+        write_int_list(data, [int(ak.value) for ak in self.arg_kinds])
+        write_int(data, self.abstract_status)
+        if self.dataclass_transform_spec is None:
+            write_tag(data, LITERAL_NONE)
+        else:
+            self.dataclass_transform_spec.write(data)
+        write_str_opt(data, self.deprecated)
+        write_str_opt(data, self.original_first_arg)
+        write_tag(data, END_TAG)
+
+    @classmethod
+    def read(cls, data: ReadBuffer) -> FuncDef:
+        name = read_str(data)
+        typ: mypy.types.FunctionLike | None = None
+        tag = read_tag(data)
+        if tag != LITERAL_NONE:
+            typ = mypy.types.read_function_like(data, tag)
+        ret = FuncDef(name, [], Block([]), typ)
+        ret._fullname = read_str(data)
+        read_flags(data, ret, FUNCDEF_FLAGS)
+        # NOTE: ret.info is set in the fixup phase.
+        ret.arg_names = read_str_opt_list(data)
+        ret.arg_kinds = [ARG_KINDS[ak] for ak in read_int_list(data)]
+        ret.abstract_status = read_int(data)
+        tag = read_tag(data)
+        if tag != LITERAL_NONE:
+            assert tag == DT_SPEC
+            ret.dataclass_transform_spec = DataclassTransformSpec.read(data)
+        ret.deprecated = read_str_opt(data)
+        ret.original_first_arg = read_str_opt(data)
+        # Leave these uninitialized so that future uses will trigger an error
+        del ret.arguments
+        del ret.max_pos
+        del ret.min_args
+        assert read_tag(data) == END_TAG
+        return ret
+
 
 # All types that are both SymbolNodes and FuncBases. See the FuncBase
 # docstring for the rationale.
-SYMBOL_FUNCBASE_TYPES = (OverloadedFuncDef, FuncDef)
+# See https://github.com/python/mypy/pull/13607#issuecomment-1236357236
+# TODO: we want to remove this at some point and just use `FuncBase` ideally.
+SYMBOL_FUNCBASE_TYPES: Final = (OverloadedFuncDef, FuncDef)
 
 
 class Decorator(SymbolNode, Statement):
@@ -796,18 +1120,19 @@ class Decorator(SymbolNode, Statement):
     A single Decorator object can include any number of function decorators.
     """
 
-    __slots__ = ('func', 'decorators', 'original_decorators', 'var', 'is_overload')
+    __slots__ = ("func", "decorators", "original_decorators", "var", "is_overload")
+
+    __match_args__ = ("decorators", "var", "func")
 
     func: FuncDef  # Decorated function
-    decorators: List[Expression]  # Decorators (may be empty)
+    decorators: list[Expression]  # Decorators (may be empty)
     # Some decorators are removed by semanal, keep the original here.
-    original_decorators: List[Expression]
+    original_decorators: list[Expression]
     # TODO: This is mostly used for the type; consider replacing with a 'type' attribute
-    var: "Var"  # Represents the decorated function obj
+    var: Var  # Represents the decorated function obj
     is_overload: bool
 
-    def __init__(self, func: FuncDef, decorators: List[Expression],
-                 var: 'Var') -> None:
+    def __init__(self, func: FuncDef, decorators: list[Expression], var: Var) -> None:
         super().__init__()
         self.func = func
         self.decorators = decorators
@@ -820,7 +1145,7 @@ class Decorator(SymbolNode, Statement):
         return self.func.name
 
     @property
-    def fullname(self) -> Bogus[str]:
+    def fullname(self) -> str:
         return self.func.fullname
 
     @property
@@ -828,39 +1153,75 @@ class Decorator(SymbolNode, Statement):
         return self.func.is_final
 
     @property
-    def info(self) -> 'TypeInfo':
+    def info(self) -> TypeInfo:
         return self.func.info
 
     @property
-    def type(self) -> 'Optional[mypy.types.Type]':
+    def type(self) -> mypy.types.Type | None:
         return self.var.type
 
     def accept(self, visitor: StatementVisitor[T]) -> T:
         return visitor.visit_decorator(self)
 
     def serialize(self) -> JsonDict:
-        return {'.class': 'Decorator',
-                'func': self.func.serialize(),
-                'var': self.var.serialize(),
-                'is_overload': self.is_overload,
-                }
+        return {
+            ".class": "Decorator",
+            "func": self.func.serialize(),
+            "var": self.var.serialize(),
+            "is_overload": self.is_overload,
+        }
 
     @classmethod
-    def deserialize(cls, data: JsonDict) -> 'Decorator':
-        assert data['.class'] == 'Decorator'
-        dec = Decorator(FuncDef.deserialize(data['func']),
-                        [],
-                        Var.deserialize(data['var']))
-        dec.is_overload = data['is_overload']
+    def deserialize(cls, data: JsonDict) -> Decorator:
+        assert data[".class"] == "Decorator"
+        dec = Decorator(FuncDef.deserialize(data["func"]), [], Var.deserialize(data["var"]))
+        dec.is_overload = data["is_overload"]
         return dec
+
+    def write(self, data: WriteBuffer) -> None:
+        write_tag(data, DECORATOR)
+        self.func.write(data)
+        self.var.write(data)
+        write_bool(data, self.is_overload)
+        write_tag(data, END_TAG)
+
+    @classmethod
+    def read(cls, data: ReadBuffer) -> Decorator:
+        assert read_tag(data) == FUNC_DEF
+        func = FuncDef.read(data)
+        assert read_tag(data) == VAR
+        var = Var.read(data)
+        dec = Decorator(func, [], var)
+        dec.is_overload = read_bool(data)
+        assert read_tag(data) == END_TAG
+        return dec
+
+    def is_dynamic(self) -> bool:
+        return self.func.is_dynamic()
 
 
 VAR_FLAGS: Final = [
-    'is_self', 'is_initialized_in_class', 'is_staticmethod',
-    'is_classmethod', 'is_property', 'is_settable_property', 'is_suppressed_import',
-    'is_classvar', 'is_abstract_var', 'is_final', 'final_unset_in_class', 'final_set_in_init',
-    'explicit_self_type', 'is_ready', 'from_module_getattr',
-    'has_explicit_value', 'allow_incompatible_override',
+    "is_self",
+    "is_cls",
+    "is_initialized_in_class",
+    "is_staticmethod",
+    "is_classmethod",
+    "is_property",
+    "is_settable_property",
+    "is_suppressed_import",
+    "is_classvar",
+    "is_abstract_var",
+    "is_final",
+    "is_index_var",
+    "final_unset_in_class",
+    "final_set_in_init",
+    "explicit_self_type",
+    "is_ready",
+    "is_inferred",
+    "invalid_partial_type",
+    "from_module_getattr",
+    "has_explicit_value",
+    "allow_incompatible_override",
 ]
 
 
@@ -870,43 +1231,54 @@ class Var(SymbolNode):
     It can refer to global/local variable or a data attribute.
     """
 
-    __slots__ = ('_name',
-                 '_fullname',
-                 'info',
-                 'type',
-                 'final_value',
-                 'is_self',
-                 'is_ready',
-                 'is_inferred',
-                 'is_initialized_in_class',
-                 'is_staticmethod',
-                 'is_classmethod',
-                 'is_property',
-                 'is_settable_property',
-                 'is_classvar',
-                 'is_abstract_var',
-                 'is_final',
-                 'final_unset_in_class',
-                 'final_set_in_init',
-                 'is_suppressed_import',
-                 'explicit_self_type',
-                 'from_module_getattr',
-                 'has_explicit_value',
-                 'allow_incompatible_override',
-                 )
+    __slots__ = (
+        "_name",
+        "_fullname",
+        "info",
+        "type",
+        "setter_type",
+        "final_value",
+        "is_self",
+        "is_cls",
+        "is_ready",
+        "is_inferred",
+        "is_initialized_in_class",
+        "is_staticmethod",
+        "is_classmethod",
+        "is_property",
+        "is_settable_property",
+        "is_classvar",
+        "is_abstract_var",
+        "is_final",
+        "is_index_var",
+        "final_unset_in_class",
+        "final_set_in_init",
+        "is_suppressed_import",
+        "explicit_self_type",
+        "from_module_getattr",
+        "has_explicit_value",
+        "allow_incompatible_override",
+        "invalid_partial_type",
+    )
 
-    def __init__(self, name: str, type: 'Optional[mypy.types.Type]' = None) -> None:
+    __match_args__ = ("name", "type", "final_value")
+
+    def __init__(self, name: str, type: mypy.types.Type | None = None) -> None:
         super().__init__()
-        self._name = name   # Name without module prefix
+        self._name = name  # Name without module prefix
         # TODO: Should be Optional[str]
-        self._fullname = cast('Bogus[str]', None)  # Name with module prefix
+        self._fullname = ""  # Name with module prefix
         # TODO: Should be Optional[TypeInfo]
         self.info = VAR_NO_INFO
-        self.type: Optional[mypy.types.Type] = type  # Declared or inferred type, or None
+        self.type: mypy.types.Type | None = type  # Declared or inferred type, or None
+        # The setter type for settable properties.
+        self.setter_type: mypy.types.CallableType | None = None
         # Is this the first argument to an ordinary method (usually "self")?
         self.is_self = False
+        # Is this the first argument to a classmethod (typically "cls")?
+        self.is_cls = False
         self.is_ready = True  # If inferred, is the inferred type available?
-        self.is_inferred = (self.type is None)
+        self.is_inferred = self.type is None
         # Is this initialized explicitly to a non-None value in class body?
         self.is_initialized_in_class = False
         self.is_staticmethod = False
@@ -915,6 +1287,7 @@ class Var(SymbolNode):
         self.is_settable_property = False
         self.is_classvar = False
         self.is_abstract_var = False
+        self.is_index_var = False
         # Set to true when this variable refers to a module we were unable to
         # parse for some reason (eg a silenced module)
         self.is_suppressed_import = False
@@ -923,7 +1296,7 @@ class Var(SymbolNode):
         # If constant value is a simple literal,
         # store the literal value (unboxed) for the benefit of
         # tools like mypyc.
-        self.final_value: Optional[Union[int, float, bool, str]] = None
+        self.final_value: int | float | complex | bool | str | None = None
         # Where the value was set (only for class attributes)
         self.final_unset_in_class = False
         self.final_set_in_init = False
@@ -942,14 +1315,21 @@ class Var(SymbolNode):
         self.has_explicit_value = False
         # If True, subclasses can override this with an incompatible type.
         self.allow_incompatible_override = False
+        # If True, this means we didn't manage to infer full type and fall back to
+        # something like list[Any]. We may decide to not use such types as context.
+        self.invalid_partial_type = False
 
     @property
     def name(self) -> str:
         return self._name
 
     @property
-    def fullname(self) -> Bogus[str]:
+    def fullname(self) -> str:
         return self._fullname
+
+    def __repr__(self) -> str:
+        name = self.fullname or self.name
+        return f"<Var {name!r} at {hex(id(self))}>"
 
     def accept(self, visitor: NodeVisitor[T]) -> T:
         return visitor.visit_var(self)
@@ -962,67 +1342,146 @@ class Var(SymbolNode):
             "name": self._name,
             "fullname": self._fullname,
             "type": None if self.type is None else self.type.serialize(),
+            "setter_type": None if self.setter_type is None else self.setter_type.serialize(),
             "flags": get_flags(self, VAR_FLAGS),
         }
         if self.final_value is not None:
-            data['final_value'] = self.final_value
+            data["final_value"] = self.final_value
         return data
 
     @classmethod
-    def deserialize(cls, data: JsonDict) -> 'Var':
-        assert data['.class'] == 'Var'
-        name = data['name']
-        type = None if data['type'] is None else mypy.types.deserialize_type(data['type'])
+    def deserialize(cls, data: JsonDict) -> Var:
+        assert data[".class"] == "Var"
+        name = data["name"]
+        type = None if data["type"] is None else mypy.types.deserialize_type(data["type"])
+        setter_type = (
+            None
+            if data["setter_type"] is None
+            else mypy.types.deserialize_type(data["setter_type"])
+        )
         v = Var(name, type)
+        assert (
+            setter_type is None
+            or isinstance(setter_type, mypy.types.ProperType)
+            and isinstance(setter_type, mypy.types.CallableType)
+        )
+        v.setter_type = setter_type
         v.is_ready = False  # Override True default set in __init__
-        v._fullname = data['fullname']
-        set_flags(v, data['flags'])
-        v.final_value = data.get('final_value')
+        v._fullname = data["fullname"]
+        set_flags(v, data["flags"])
+        v.final_value = data.get("final_value")
+        return v
+
+    def write(self, data: WriteBuffer) -> None:
+        write_tag(data, VAR)
+        write_str(data, self._name)
+        mypy.types.write_type_opt(data, self.type)
+        mypy.types.write_type_opt(data, self.setter_type)
+        write_str(data, self._fullname)
+        write_flags(data, self, VAR_FLAGS)
+        write_literal(data, self.final_value)
+        write_tag(data, END_TAG)
+
+    @classmethod
+    def read(cls, data: ReadBuffer) -> Var:
+        name = read_str(data)
+        typ = mypy.types.read_type_opt(data)
+        v = Var(name, typ)
+        setter_type: mypy.types.CallableType | None = None
+        tag = read_tag(data)
+        if tag != LITERAL_NONE:
+            assert tag == mypy.types.CALLABLE_TYPE
+            setter_type = mypy.types.CallableType.read(data)
+        v.setter_type = setter_type
+        v.is_ready = False  # Override True default set in __init__
+        v._fullname = read_str(data)
+        read_flags(data, v, VAR_FLAGS)
+        tag = read_tag(data)
+        if tag == LITERAL_COMPLEX:
+            v.final_value = complex(read_float_bare(data), read_float_bare(data))
+        elif tag != LITERAL_NONE:
+            v.final_value = read_literal(data, tag)
+        assert read_tag(data) == END_TAG
         return v
 
 
 class ClassDef(Statement):
     """Class definition"""
 
-    __slots__ = ('name', 'fullname', 'defs', 'type_vars', 'base_type_exprs',
-                 'removed_base_type_exprs', 'info', 'metaclass', 'decorators',
-                 'keywords', 'analyzed', 'has_incompatible_baseclass')
+    __slots__ = (
+        "name",
+        "_fullname",
+        "defs",
+        "type_args",
+        "type_vars",
+        "base_type_exprs",
+        "removed_base_type_exprs",
+        "info",
+        "metaclass",
+        "decorators",
+        "keywords",
+        "analyzed",
+        "has_incompatible_baseclass",
+        "docstring",
+        "removed_statements",
+    )
+
+    __match_args__ = ("name", "defs")
 
     name: str  # Name of the class without module prefix
-    fullname: Bogus[str]  # Fully qualified name of the class
-    defs: "Block"
-    type_vars: List["mypy.types.TypeVarLikeType"]
+    _fullname: str  # Fully qualified name of the class
+    defs: Block
+    # New-style type parameters (PEP 695), unanalyzed
+    type_args: list[TypeParam] | None
+    # Semantically analyzed type parameters (all syntax variants)
+    type_vars: list[mypy.types.TypeVarLikeType]
     # Base class expressions (not semantically analyzed -- can be arbitrary expressions)
-    base_type_exprs: List[Expression]
+    base_type_exprs: list[Expression]
     # Special base classes like Generic[...] get moved here during semantic analysis
-    removed_base_type_exprs: List[Expression]
-    info: "TypeInfo"  # Related TypeInfo
-    metaclass: Optional[Expression]
-    decorators: List[Expression]
-    keywords: "OrderedDict[str, Expression]"
-    analyzed: Optional[Expression]
+    removed_base_type_exprs: list[Expression]
+    info: TypeInfo  # Related TypeInfo
+    metaclass: Expression | None
+    decorators: list[Expression]
+    keywords: dict[str, Expression]
+    analyzed: Expression | None
     has_incompatible_baseclass: bool
+    # Used by special forms like NamedTuple and TypedDict to store invalid statements
+    removed_statements: list[Statement]
 
-    def __init__(self,
-                 name: str,
-                 defs: 'Block',
-                 type_vars: Optional[List['mypy.types.TypeVarLikeType']] = None,
-                 base_type_exprs: Optional[List[Expression]] = None,
-                 metaclass: Optional[Expression] = None,
-                 keywords: Optional[List[Tuple[str, Expression]]] = None) -> None:
+    def __init__(
+        self,
+        name: str,
+        defs: Block,
+        type_vars: list[mypy.types.TypeVarLikeType] | None = None,
+        base_type_exprs: list[Expression] | None = None,
+        metaclass: Expression | None = None,
+        keywords: list[tuple[str, Expression]] | None = None,
+        type_args: list[TypeParam] | None = None,
+    ) -> None:
         super().__init__()
         self.name = name
-        self.fullname = None  # type: ignore
+        self._fullname = ""
         self.defs = defs
         self.type_vars = type_vars or []
+        self.type_args = type_args
         self.base_type_exprs = base_type_exprs or []
         self.removed_base_type_exprs = []
         self.info = CLASSDEF_NO_INFO
         self.metaclass = metaclass
         self.decorators = []
-        self.keywords = OrderedDict(keywords or [])
+        self.keywords = dict(keywords) if keywords else {}
         self.analyzed = None
         self.has_incompatible_baseclass = False
+        self.docstring: str | None = None
+        self.removed_statements = []
+
+    @property
+    def fullname(self) -> str:
+        return self._fullname
+
+    @fullname.setter
+    def fullname(self, v: str) -> None:
+        self._fullname = v
 
     def accept(self, visitor: StatementVisitor[T]) -> T:
         return visitor.visit_class_def(self)
@@ -1033,33 +1492,53 @@ class ClassDef(Statement):
     def serialize(self) -> JsonDict:
         # Not serialized: defs, base_type_exprs, metaclass, decorators,
         # analyzed (for named tuples etc.)
-        return {'.class': 'ClassDef',
-                'name': self.name,
-                'fullname': self.fullname,
-                'type_vars': [v.serialize() for v in self.type_vars],
-                }
+        return {
+            ".class": "ClassDef",
+            "name": self.name,
+            "fullname": self.fullname,
+            "type_vars": [v.serialize() for v in self.type_vars],
+        }
 
     @classmethod
-    def deserialize(self, data: JsonDict) -> 'ClassDef':
-        assert data['.class'] == 'ClassDef'
-        res = ClassDef(data['name'],
-                       Block([]),
-                       # https://github.com/python/mypy/issues/12257
-                       [cast(mypy.types.TypeVarLikeType, mypy.types.deserialize_type(v))
-                        for v in data['type_vars']],
-                       )
-        res.fullname = data['fullname']
+    def deserialize(cls, data: JsonDict) -> ClassDef:
+        assert data[".class"] == "ClassDef"
+        res = ClassDef(
+            data["name"],
+            Block([]),
+            # https://github.com/python/mypy/issues/12257
+            [
+                cast(mypy.types.TypeVarLikeType, mypy.types.deserialize_type(v))
+                for v in data["type_vars"]
+            ],
+        )
+        res.fullname = data["fullname"]
+        return res
+
+    def write(self, data: WriteBuffer) -> None:
+        write_tag(data, CLASS_DEF)
+        write_str(data, self.name)
+        mypy.types.write_type_list(data, self.type_vars)
+        write_str(data, self.fullname)
+        write_tag(data, END_TAG)
+
+    @classmethod
+    def read(cls, data: ReadBuffer) -> ClassDef:
+        res = ClassDef(read_str(data), Block([]), mypy.types.read_type_var_likes(data))
+        res.fullname = read_str(data)
+        assert read_tag(data) == END_TAG
         return res
 
 
 class GlobalDecl(Statement):
     """Declaration global x, y, ..."""
 
-    __slots__ = ('names',)
+    __slots__ = ("names",)
 
-    names: List[str]
+    __match_args__ = ("names",)
 
-    def __init__(self, names: List[str]) -> None:
+    names: list[str]
+
+    def __init__(self, names: list[str]) -> None:
         super().__init__()
         self.names = names
 
@@ -1070,11 +1549,13 @@ class GlobalDecl(Statement):
 class NonlocalDecl(Statement):
     """Declaration nonlocal x, y, ..."""
 
-    __slots__ = ('names',)
+    __slots__ = ("names",)
 
-    names: List[str]
+    __match_args__ = ("names",)
 
-    def __init__(self, names: List[str]) -> None:
+    names: list[str]
+
+    def __init__(self, names: list[str]) -> None:
         super().__init__()
         self.names = names
 
@@ -1083,9 +1564,11 @@ class NonlocalDecl(Statement):
 
 
 class Block(Statement):
-    __slots__ = ('body', 'is_unreachable')
+    __slots__ = ("body", "is_unreachable")
 
-    def __init__(self, body: List[Statement]) -> None:
+    __match_args__ = ("body", "is_unreachable")
+
+    def __init__(self, body: list[Statement], *, is_unreachable: bool = False) -> None:
         super().__init__()
         self.body = body
         # True if we can determine that this block is not executed during semantic
@@ -1093,7 +1576,7 @@ class Block(Statement):
         # something like "if PY3:" when using Python 2. However, some code is
         # only considered unreachable during type checking and this is not true
         # in those cases.
-        self.is_unreachable = False
+        self.is_unreachable = is_unreachable
 
     def accept(self, visitor: StatementVisitor[T]) -> T:
         return visitor.visit_block(self)
@@ -1105,7 +1588,9 @@ class Block(Statement):
 class ExpressionStmt(Statement):
     """An expression as a statement, such as print(s)."""
 
-    __slots__ = ('expr',)
+    __slots__ = ("expr",)
+
+    __match_args__ = ("expr",)
 
     expr: Expression
 
@@ -1128,16 +1613,26 @@ class AssignmentStmt(Statement):
     An lvalue can be NameExpr, TupleExpr, ListExpr, MemberExpr, or IndexExpr.
     """
 
-    __slots__ = ('lvalues', 'rvalue', 'type', 'unanalyzed_type', 'new_syntax',
-                 'is_alias_def', 'is_final_def')
+    __slots__ = (
+        "lvalues",
+        "rvalue",
+        "type",
+        "unanalyzed_type",
+        "new_syntax",
+        "is_alias_def",
+        "is_final_def",
+        "invalid_recursive_alias",
+    )
 
-    lvalues: List[Lvalue]
+    __match_args__ = ("lvalues", "rvalues", "type")
+
+    lvalues: list[Lvalue]
     # This is a TempNode if and only if no rvalue (x: t).
     rvalue: Expression
     # Declared type in a comment, may be None.
-    type: Optional["mypy.types.Type"]
+    type: mypy.types.Type | None
     # Original, not semantically analyzed type in annotation (used for reprocessing)
-    unanalyzed_type: Optional["mypy.types.Type"]
+    unanalyzed_type: mypy.types.Type | None
     # This indicates usage of PEP 526 type annotation syntax in assignment.
     new_syntax: bool
     # Does this assignment define a type alias?
@@ -1149,9 +1644,17 @@ class AssignmentStmt(Statement):
     # a final declaration overrides another final declaration (this is checked
     # during type checking when MROs are known).
     is_final_def: bool
+    # Stop further processing of this assignment, to prevent flipping back and forth
+    # during semantic analysis passes.
+    invalid_recursive_alias: bool
 
-    def __init__(self, lvalues: List[Lvalue], rvalue: Expression,
-                 type: 'Optional[mypy.types.Type]' = None, new_syntax: bool = False) -> None:
+    def __init__(
+        self,
+        lvalues: list[Lvalue],
+        rvalue: Expression,
+        type: mypy.types.Type | None = None,
+        new_syntax: bool = False,
+    ) -> None:
         super().__init__()
         self.lvalues = lvalues
         self.rvalue = rvalue
@@ -1160,6 +1663,7 @@ class AssignmentStmt(Statement):
         self.new_syntax = new_syntax
         self.is_alias_def = False
         self.is_final_def = False
+        self.invalid_recursive_alias = False
 
     def accept(self, visitor: StatementVisitor[T]) -> T:
         return visitor.visit_assignment_stmt(self)
@@ -1168,7 +1672,9 @@ class AssignmentStmt(Statement):
 class OperatorAssignmentStmt(Statement):
     """Operator assignment statement such as x += 1"""
 
-    __slots__ = ('op', 'lvalue', 'rvalue')
+    __slots__ = ("op", "lvalue", "rvalue")
+
+    __match_args__ = ("lvalue", "op", "rvalue")
 
     op: str  # TODO: Enum?
     lvalue: Lvalue
@@ -1185,13 +1691,15 @@ class OperatorAssignmentStmt(Statement):
 
 
 class WhileStmt(Statement):
-    __slots__ = ('expr', 'body', 'else_body')
+    __slots__ = ("expr", "body", "else_body")
+
+    __match_args__ = ("expr", "body", "else_body")
 
     expr: Expression
     body: Block
-    else_body: Optional[Block]
+    else_body: Block | None
 
-    def __init__(self, expr: Expression, body: Block, else_body: Optional[Block]) -> None:
+    def __init__(self, expr: Expression, body: Block, else_body: Block | None) -> None:
         super().__init__()
         self.expr = expr
         self.body = body
@@ -1202,32 +1710,44 @@ class WhileStmt(Statement):
 
 
 class ForStmt(Statement):
-    __slots__ = ('index', 'index_type', 'unanalyzed_index_type',
-                 'inferred_item_type', 'inferred_iterator_type',
-                 'expr', 'body', 'else_body', 'is_async')
+    __slots__ = (
+        "index",
+        "index_type",
+        "unanalyzed_index_type",
+        "inferred_item_type",
+        "inferred_iterator_type",
+        "expr",
+        "body",
+        "else_body",
+        "is_async",
+    )
+
+    __match_args__ = ("index", "index_type", "expr", "body", "else_body")
 
     # Index variables
     index: Lvalue
     # Type given by type comments for index, can be None
-    index_type: Optional["mypy.types.Type"]
+    index_type: mypy.types.Type | None
     # Original, not semantically analyzed type in annotation (used for reprocessing)
-    unanalyzed_index_type: Optional["mypy.types.Type"]
+    unanalyzed_index_type: mypy.types.Type | None
     # Inferred iterable item type
-    inferred_item_type: Optional["mypy.types.Type"]
+    inferred_item_type: mypy.types.Type | None
     # Inferred iterator type
-    inferred_iterator_type: Optional["mypy.types.Type"]
+    inferred_iterator_type: mypy.types.Type | None
     # Expression to iterate
     expr: Expression
     body: Block
-    else_body: Optional[Block]
+    else_body: Block | None
     is_async: bool  # True if `async for ...` (PEP 492, Python 3.5)
 
-    def __init__(self,
-                 index: Lvalue,
-                 expr: Expression,
-                 body: Block,
-                 else_body: Optional[Block],
-                 index_type: 'Optional[mypy.types.Type]' = None) -> None:
+    def __init__(
+        self,
+        index: Lvalue,
+        expr: Expression,
+        body: Block,
+        else_body: Block | None,
+        index_type: mypy.types.Type | None = None,
+    ) -> None:
         super().__init__()
         self.index = index
         self.index_type = index_type
@@ -1244,11 +1764,13 @@ class ForStmt(Statement):
 
 
 class ReturnStmt(Statement):
-    __slots__ = ('expr',)
+    __slots__ = ("expr",)
 
-    expr: Optional[Expression]
+    __match_args__ = ("expr",)
 
-    def __init__(self, expr: Optional[Expression]) -> None:
+    expr: Expression | None
+
+    def __init__(self, expr: Expression | None) -> None:
         super().__init__()
         self.expr = expr
 
@@ -1257,12 +1779,14 @@ class ReturnStmt(Statement):
 
 
 class AssertStmt(Statement):
-    __slots__ = ('expr', 'msg')
+    __slots__ = ("expr", "msg")
+
+    __match_args__ = ("expr", "msg")
 
     expr: Expression
-    msg: Optional[Expression]
+    msg: Expression | None
 
-    def __init__(self, expr: Expression, msg: Optional[Expression] = None) -> None:
+    def __init__(self, expr: Expression, msg: Expression | None = None) -> None:
         super().__init__()
         self.expr = expr
         self.msg = msg
@@ -1272,7 +1796,9 @@ class AssertStmt(Statement):
 
 
 class DelStmt(Statement):
-    __slots__ = ('expr',)
+    __slots__ = ("expr",)
+
+    __match_args__ = ("expr",)
 
     expr: Lvalue
 
@@ -1306,57 +1832,73 @@ class PassStmt(Statement):
 
 
 class IfStmt(Statement):
-    __slots__ = ('expr', 'body', 'else_body')
+    __slots__ = ("expr", "body", "else_body", "unreachable_else")
 
-    expr: List[Expression]
-    body: List[Block]
-    else_body: Optional[Block]
+    __match_args__ = ("expr", "body", "else_body", "unreachable_else")
 
-    def __init__(self, expr: List[Expression], body: List[Block],
-                 else_body: Optional[Block]) -> None:
+    expr: list[Expression]
+    body: list[Block]
+    else_body: Block | None
+    # (If there is actually no else statement, semantic analysis may nevertheless create an
+    # empty else block and mark it permanently as unreachable to tell that the control flow
+    # must always go through the if block.)
+    unreachable_else: bool
+    # (Type checking may modify this flag repeatedly to indicate whether an actually available
+    # or unavailable else block is unreachable, considering the current type information.)
+
+    def __init__(self, expr: list[Expression], body: list[Block], else_body: Block | None) -> None:
         super().__init__()
         self.expr = expr
         self.body = body
         self.else_body = else_body
+        self.unreachable_else = False
 
     def accept(self, visitor: StatementVisitor[T]) -> T:
         return visitor.visit_if_stmt(self)
 
 
 class RaiseStmt(Statement):
-    __slots__ = ('expr', 'from_expr', 'legacy_mode')
+    __slots__ = ("expr", "from_expr")
+
+    __match_args__ = ("expr", "from_expr")
 
     # Plain 'raise' is a valid statement.
-    expr: Optional[Expression]
-    from_expr: Optional[Expression]
-    # Is set when python2 has `raise exc, msg, traceback`.
-    legacy_mode: bool
+    expr: Expression | None
+    from_expr: Expression | None
 
-    def __init__(self, expr: Optional[Expression], from_expr: Optional[Expression]) -> None:
+    def __init__(self, expr: Expression | None, from_expr: Expression | None) -> None:
         super().__init__()
         self.expr = expr
         self.from_expr = from_expr
-        self.legacy_mode = False
 
     def accept(self, visitor: StatementVisitor[T]) -> T:
         return visitor.visit_raise_stmt(self)
 
 
 class TryStmt(Statement):
-    __slots__ = ('body', 'types', 'vars', 'handlers', 'else_body', 'finally_body')
+    __slots__ = ("body", "types", "vars", "handlers", "else_body", "finally_body", "is_star")
+
+    __match_args__ = ("body", "types", "vars", "handlers", "else_body", "finally_body", "is_star")
 
     body: Block  # Try body
     # Plain 'except:' also possible
-    types: List[Optional[Expression]]  # Except type expressions
-    vars: List[Optional["NameExpr"]]  # Except variable names
-    handlers: List[Block]  # Except bodies
-    else_body: Optional[Block]
-    finally_body: Optional[Block]
+    types: list[Expression | None]  # Except type expressions
+    vars: list[NameExpr | None]  # Except variable names
+    handlers: list[Block]  # Except bodies
+    else_body: Block | None
+    finally_body: Block | None
+    # Whether this is try ... except* (added in Python 3.11)
+    is_star: bool
 
-    def __init__(self, body: Block, vars: List['Optional[NameExpr]'],
-                 types: List[Optional[Expression]],
-                 handlers: List[Block], else_body: Optional[Block],
-                 finally_body: Optional[Block]) -> None:
+    def __init__(
+        self,
+        body: Block,
+        vars: list[NameExpr | None],
+        types: list[Expression | None],
+        handlers: list[Block],
+        else_body: Block | None,
+        finally_body: Block | None,
+    ) -> None:
         super().__init__()
         self.body = body
         self.vars = vars
@@ -1364,26 +1906,33 @@ class TryStmt(Statement):
         self.handlers = handlers
         self.else_body = else_body
         self.finally_body = finally_body
+        self.is_star = False
 
     def accept(self, visitor: StatementVisitor[T]) -> T:
         return visitor.visit_try_stmt(self)
 
 
 class WithStmt(Statement):
-    __slots__ = ('expr', 'target', 'unanalyzed_type',
-                 'analyzed_types', 'body', 'is_async')
+    __slots__ = ("expr", "target", "unanalyzed_type", "analyzed_types", "body", "is_async")
 
-    expr: List[Expression]
-    target: List[Optional[Lvalue]]
+    __match_args__ = ("expr", "target", "body")
+
+    expr: list[Expression]
+    target: list[Lvalue | None]
     # Type given by type comments for target, can be None
-    unanalyzed_type: Optional["mypy.types.Type"]
+    unanalyzed_type: mypy.types.Type | None
     # Semantically analyzed types from type comment (TypeList type expanded)
-    analyzed_types: List["mypy.types.Type"]
+    analyzed_types: list[mypy.types.Type]
     body: Block
     is_async: bool  # True if `async with ...` (PEP 492, Python 3.5)
 
-    def __init__(self, expr: List[Expression], target: List[Optional[Lvalue]],
-                 body: Block, target_type: 'Optional[mypy.types.Type]' = None) -> None:
+    def __init__(
+        self,
+        expr: list[Expression],
+        target: list[Lvalue | None],
+        body: Block,
+        target_type: mypy.types.Type | None = None,
+    ) -> None:
         super().__init__()
         self.expr = expr
         self.target = target
@@ -1397,16 +1946,27 @@ class WithStmt(Statement):
 
 
 class MatchStmt(Statement):
-    subject: Expression
-    patterns: List['Pattern']
-    guards: List[Optional[Expression]]
-    bodies: List[Block]
+    __slots__ = ("subject", "subject_dummy", "patterns", "guards", "bodies")
 
-    def __init__(self, subject: Expression, patterns: List['Pattern'],
-                 guards: List[Optional[Expression]], bodies: List[Block]) -> None:
+    __match_args__ = ("subject", "patterns", "guards", "bodies")
+
+    subject: Expression
+    subject_dummy: NameExpr | None
+    patterns: list[Pattern]
+    guards: list[Expression | None]
+    bodies: list[Block]
+
+    def __init__(
+        self,
+        subject: Expression,
+        patterns: list[Pattern],
+        guards: list[Expression | None],
+        bodies: list[Block],
+    ) -> None:
         super().__init__()
         assert len(patterns) == len(guards) == len(bodies)
         self.subject = subject
+        self.subject_dummy = None
         self.patterns = patterns
         self.guards = guards
         self.bodies = bodies
@@ -1415,48 +1975,27 @@ class MatchStmt(Statement):
         return visitor.visit_match_stmt(self)
 
 
-class PrintStmt(Statement):
-    """Python 2 print statement"""
+class TypeAliasStmt(Statement):
+    __slots__ = ("name", "type_args", "value", "invalid_recursive_alias", "alias_node")
 
-    __slots__ = ('args', 'newline', 'target')
+    __match_args__ = ("name", "type_args", "value")
 
-    args: List[Expression]
-    newline: bool
-    # The file-like target object (given using >>).
-    target: Optional[Expression]
+    name: NameExpr
+    type_args: list[TypeParam]
+    value: LambdaExpr  # Return value will get translated into a type
+    invalid_recursive_alias: bool
+    alias_node: TypeAlias | None
 
-    def __init__(self,
-                 args: List[Expression],
-                 newline: bool,
-                 target: Optional[Expression] = None) -> None:
+    def __init__(self, name: NameExpr, type_args: list[TypeParam], value: LambdaExpr) -> None:
         super().__init__()
-        self.args = args
-        self.newline = newline
-        self.target = target
+        self.name = name
+        self.type_args = type_args
+        self.value = value
+        self.invalid_recursive_alias = False
+        self.alias_node = None
 
     def accept(self, visitor: StatementVisitor[T]) -> T:
-        return visitor.visit_print_stmt(self)
-
-
-class ExecStmt(Statement):
-    """Python 2 exec statement"""
-
-    __slots__ = ('expr', 'globals', 'locals')
-
-    expr: Expression
-    globals: Optional[Expression]
-    locals: Optional[Expression]
-
-    def __init__(self, expr: Expression,
-                 globals: Optional[Expression],
-                 locals: Optional[Expression]) -> None:
-        super().__init__()
-        self.expr = expr
-        self.globals = globals
-        self.locals = locals
-
-    def accept(self, visitor: StatementVisitor[T]) -> T:
-        return visitor.visit_exec_stmt(self)
+        return visitor.visit_type_alias_stmt(self)
 
 
 # Expressions
@@ -1465,7 +2004,9 @@ class ExecStmt(Statement):
 class IntExpr(Expression):
     """Integer literal"""
 
-    __slots__ = ('value',)
+    __slots__ = ("value",)
+
+    __match_args__ = ("value",)
 
     value: int  # 0 by default
 
@@ -1477,51 +2018,44 @@ class IntExpr(Expression):
         return visitor.visit_int_expr(self)
 
 
-# How mypy uses StrExpr, BytesExpr, and UnicodeExpr:
-# In Python 2 mode:
-# b'x', 'x' -> StrExpr
-# u'x' -> UnicodeExpr
-# BytesExpr is unused
+# How mypy uses StrExpr and BytesExpr:
 #
-# In Python 3 mode:
 # b'x' -> BytesExpr
 # 'x', u'x' -> StrExpr
-# UnicodeExpr is unused
+
 
 class StrExpr(Expression):
     """String literal"""
 
-    __slots__ = ('value', 'from_python_3')
+    __slots__ = ("value", "as_type")
+
+    __match_args__ = ("value",)
 
     value: str  # '' by default
+    # If this value expression can also be parsed as a valid type expression,
+    # represents the type denoted by the type expression.
+    # None means "is not a type expression".
+    as_type: NotParsed | mypy.types.Type | None
 
-    # Keeps track of whether this string originated from Python 2 source code vs
-    # Python 3 source code. We need to keep track of this information so we can
-    # correctly handle types that have "nested strings". For example, consider this
-    # type alias, where we have a forward reference to a literal type:
-    #
-    #     Alias = List["Literal['foo']"]
-    #
-    # When parsing this, we need to know whether the outer string and alias came from
-    # Python 2 code vs Python 3 code so we can determine whether the inner `Literal['foo']`
-    # is meant to be `Literal[u'foo']` or `Literal[b'foo']`.
-    #
-    # This field keeps track of that information.
-    from_python_3: bool
-
-    def __init__(self, value: str, from_python_3: bool = False) -> None:
+    def __init__(self, value: str) -> None:
         super().__init__()
         self.value = value
-        self.from_python_3 = from_python_3
+        self.as_type = NotParsed.VALUE
 
     def accept(self, visitor: ExpressionVisitor[T]) -> T:
         return visitor.visit_str_expr(self)
 
 
+def is_StrExpr_list(seq: list[Expression]) -> TypeGuard[list[StrExpr]]:  # noqa: N802
+    return all(isinstance(item, StrExpr) for item in seq)
+
+
 class BytesExpr(Expression):
     """Bytes literal"""
 
-    __slots__ = ('value',)
+    __slots__ = ("value",)
+
+    __match_args__ = ("value",)
 
     # Note: we deliberately do NOT use bytes here because it ends up
     # unnecessarily complicating a lot of the result logic. For example,
@@ -1542,25 +2076,12 @@ class BytesExpr(Expression):
         return visitor.visit_bytes_expr(self)
 
 
-class UnicodeExpr(Expression):
-    """Unicode literal (Python 2.x)"""
-
-    __slots__ = ('value',)
-
-    value: str
-
-    def __init__(self, value: str) -> None:
-        super().__init__()
-        self.value = value
-
-    def accept(self, visitor: ExpressionVisitor[T]) -> T:
-        return visitor.visit_unicode_expr(self)
-
-
 class FloatExpr(Expression):
     """Float literal"""
 
-    __slots__ = ('value',)
+    __slots__ = ("value",)
+
+    __match_args__ = ("value",)
 
     value: float  # 0.0 by default
 
@@ -1575,7 +2096,9 @@ class FloatExpr(Expression):
 class ComplexExpr(Expression):
     """Complex literal"""
 
-    __slots__ = ('value',)
+    __slots__ = ("value",)
+
+    __match_args__ = ("value",)
 
     value: complex
 
@@ -1599,7 +2122,9 @@ class EllipsisExpr(Expression):
 class StarExpr(Expression):
     """Star expression"""
 
-    __slots__ = ('expr', 'valid')
+    __slots__ = ("expr", "valid")
+
+    __match_args__ = ("expr", "valid")
 
     expr: Expression
     valid: bool
@@ -1618,17 +2143,25 @@ class StarExpr(Expression):
 class RefExpr(Expression):
     """Abstract base class for name-like constructs"""
 
-    __slots__ = ('kind', 'node', 'fullname', 'is_new_def', 'is_inferred_def', 'is_alias_rvalue',
-                 'type_guard')
+    __slots__ = (
+        "kind",
+        "node",
+        "_fullname",
+        "is_new_def",
+        "is_inferred_def",
+        "is_alias_rvalue",
+        "type_guard",
+        "type_is",
+    )
 
     def __init__(self) -> None:
         super().__init__()
         # LDEF/GDEF/MDEF/... (None if not available)
-        self.kind: Optional[int] = None
+        self.kind: int | None = None
         # Var, FuncDef or TypeInfo that describes this
-        self.node: Optional[SymbolNode] = None
+        self.node: SymbolNode | None = None
         # Fully qualified name (or name if not global)
-        self.fullname: Optional[str] = None
+        self._fullname = ""
         # Does this define a new name?
         self.is_new_def = False
         # Does this define a new name with inferred type?
@@ -1639,7 +2172,17 @@ class RefExpr(Expression):
         # Is this expression appears as an rvalue of a valid type alias definition?
         self.is_alias_rvalue = False
         # Cache type guard from callable_type.type_guard
-        self.type_guard: Optional["mypy.types.Type"] = None
+        self.type_guard: mypy.types.Type | None = None
+        # And same for TypeIs
+        self.type_is: mypy.types.Type | None = None
+
+    @property
+    def fullname(self) -> str:
+        return self._fullname
+
+    @fullname.setter
+    def fullname(self, v: str) -> None:
+        self._fullname = v
 
 
 class NameExpr(RefExpr):
@@ -1648,11 +2191,13 @@ class NameExpr(RefExpr):
     This refers to a local name, global name or a module.
     """
 
-    __slots__ = ('name', 'is_special_form')
+    __slots__ = ("name", "is_special_form")
+
+    __match_args__ = ("name", "node")
 
     def __init__(self, name: str) -> None:
         super().__init__()
-        self.name = name  # Name referred to (may be qualified)
+        self.name = name  # Name referred to
         # Is this a l.h.s. of a special form assignment like typed dict or type variable?
         self.is_special_form = False
 
@@ -1660,13 +2205,15 @@ class NameExpr(RefExpr):
         return visitor.visit_name_expr(self)
 
     def serialize(self) -> JsonDict:
-        assert False, "Serializing NameExpr: %s" % (self,)
+        assert False, f"Serializing NameExpr: {self}"
 
 
 class MemberExpr(RefExpr):
     """Member access expression x.y"""
 
-    __slots__ = ('expr', 'name', 'def_var')
+    __slots__ = ("expr", "name", "def_var")
+
+    __match_args__ = ("expr", "name", "node")
 
     def __init__(self, expr: Expression, name: str) -> None:
         super().__init__()
@@ -1674,7 +2221,7 @@ class MemberExpr(RefExpr):
         self.name = name
         # The variable node related to a definition through 'self.x = <initializer>'.
         # The nodes of other kinds of member expressions are resolved during type checking.
-        self.def_var: Optional[Var] = None
+        self.def_var: Var | None = None
 
     def accept(self, visitor: ExpressionVisitor[T]) -> T:
         return visitor.visit_member_expr(self)
@@ -1697,18 +2244,10 @@ class ArgKind(Enum):
     ARG_NAMED_OPT = 5
 
     def is_positional(self, star: bool = False) -> bool:
-        return (
-            self == ARG_POS
-            or self == ARG_OPT
-            or (star and self == ARG_STAR)
-        )
+        return self == ARG_POS or self == ARG_OPT or (star and self == ARG_STAR)
 
     def is_named(self, star: bool = False) -> bool:
-        return (
-            self == ARG_NAMED
-            or self == ARG_NAMED_OPT
-            or (star and self == ARG_STAR2)
-        )
+        return self == ARG_NAMED or self == ARG_NAMED_OPT or (star and self == ARG_STAR2)
 
     def is_required(self) -> bool:
         return self == ARG_POS or self == ARG_NAMED
@@ -1727,6 +2266,8 @@ ARG_NAMED: Final = ArgKind.ARG_NAMED
 ARG_STAR2: Final = ArgKind.ARG_STAR2
 ARG_NAMED_OPT: Final = ArgKind.ARG_NAMED_OPT
 
+ARG_KINDS: Final = (ARG_POS, ARG_OPT, ARG_STAR, ARG_NAMED, ARG_STAR2, ARG_NAMED_OPT)
+
 
 class CallExpr(Expression):
     """Call expression.
@@ -1735,14 +2276,18 @@ class CallExpr(Expression):
     such as cast(...) and None  # type: ....
     """
 
-    __slots__ = ('callee', 'args', 'arg_kinds', 'arg_names', 'analyzed')
+    __slots__ = ("callee", "args", "arg_kinds", "arg_names", "analyzed")
 
-    def __init__(self,
-                 callee: Expression,
-                 args: List[Expression],
-                 arg_kinds: List[ArgKind],
-                 arg_names: List[Optional[str]],
-                 analyzed: Optional[Expression] = None) -> None:
+    __match_args__ = ("callee", "args", "arg_kinds", "arg_names")
+
+    def __init__(
+        self,
+        callee: Expression,
+        args: list[Expression],
+        arg_kinds: list[ArgKind],
+        arg_names: list[str | None],
+        analyzed: Expression | None = None,
+    ) -> None:
         super().__init__()
         if not arg_names:
             arg_names = [None] * len(args)
@@ -1751,7 +2296,7 @@ class CallExpr(Expression):
         self.args = args
         self.arg_kinds = arg_kinds  # ARG_ constants
         # Each name can be None if not a keyword argument.
-        self.arg_names: List[Optional[str]] = arg_names
+        self.arg_names: list[str | None] = arg_names
         # If not None, the node that represents the meaning of the CallExpr. For
         # cast(...) this is a CastExpr.
         self.analyzed = analyzed
@@ -1761,7 +2306,9 @@ class CallExpr(Expression):
 
 
 class YieldFromExpr(Expression):
-    __slots__ = ('expr',)
+    __slots__ = ("expr",)
+
+    __match_args__ = ("expr",)
 
     expr: Expression
 
@@ -1774,11 +2321,13 @@ class YieldFromExpr(Expression):
 
 
 class YieldExpr(Expression):
-    __slots__ = ('expr',)
+    __slots__ = ("expr",)
 
-    expr: Optional[Expression]
+    __match_args__ = ("expr",)
 
-    def __init__(self, expr: Optional[Expression]) -> None:
+    expr: Expression | None
+
+    def __init__(self, expr: Expression | None) -> None:
         super().__init__()
         self.expr = expr
 
@@ -1792,15 +2341,21 @@ class IndexExpr(Expression):
     Also wraps type application such as List[int] as a special form.
     """
 
-    __slots__ = ('base', 'index', 'method_type', 'analyzed')
+    __slots__ = ("base", "index", "method_type", "analyzed", "as_type")
+
+    __match_args__ = ("base", "index")
 
     base: Expression
     index: Expression
     # Inferred __getitem__ method type
-    method_type: Optional["mypy.types.Type"]
+    method_type: mypy.types.Type | None
     # If not None, this is actually semantically a type application
     # Class[type, ...] or a type alias initializer.
-    analyzed: Union["TypeApplication", "TypeAliasExpr", None]
+    analyzed: TypeApplication | TypeAliasExpr | None
+    # If this value expression can also be parsed as a valid type expression,
+    # represents the type denoted by the type expression.
+    # None means "is not a type expression".
+    as_type: NotParsed | mypy.types.Type | None
 
     def __init__(self, base: Expression, index: Expression) -> None:
         super().__init__()
@@ -1808,6 +2363,7 @@ class IndexExpr(Expression):
         self.index = index
         self.method_type = None
         self.analyzed = None
+        self.as_type = NotParsed.VALUE
 
     def accept(self, visitor: ExpressionVisitor[T]) -> T:
         return visitor.visit_index_expr(self)
@@ -1816,12 +2372,14 @@ class IndexExpr(Expression):
 class UnaryExpr(Expression):
     """Unary operation"""
 
-    __slots__ = ('op', 'expr', 'method_type')
+    __slots__ = ("op", "expr", "method_type")
+
+    __match_args__ = ("op", "expr")
 
     op: str  # TODO: Enum?
     expr: Expression
     # Inferred operator method type
-    method_type: Optional["mypy.types.Type"]
+    method_type: mypy.types.Type | None
 
     def __init__(self, op: str, expr: Expression) -> None:
         super().__init__()
@@ -1836,9 +2394,11 @@ class UnaryExpr(Expression):
 class AssignmentExpr(Expression):
     """Assignment expressions in Python 3.8+, like "a := 2"."""
 
-    __slots__ = ('target', 'value')
+    __slots__ = ("target", "value")
 
-    def __init__(self, target: Expression, value: Expression) -> None:
+    __match_args__ = ("target", "value")
+
+    def __init__(self, target: NameExpr, value: Expression) -> None:
         super().__init__()
         self.target = target
         self.value = value
@@ -1848,23 +2408,43 @@ class AssignmentExpr(Expression):
 
 
 class OpExpr(Expression):
-    """Binary operation (other than . or [] or comparison operators,
-    which have specific nodes)."""
+    """Binary operation.
 
-    __slots__ = ('op', 'left', 'right',
-                 'method_type', 'right_always', 'right_unreachable')
+    The dot (.), [] and comparison operators have more specific nodes.
+    """
+
+    __slots__ = (
+        "op",
+        "left",
+        "right",
+        "method_type",
+        "right_always",
+        "right_unreachable",
+        "analyzed",
+        "as_type",
+    )
+
+    __match_args__ = ("left", "op", "right")
 
     op: str  # TODO: Enum?
     left: Expression
     right: Expression
     # Inferred type for the operator method type (when relevant).
-    method_type: Optional["mypy.types.Type"]
+    method_type: mypy.types.Type | None
     # Per static analysis only: Is the right side going to be evaluated every time?
     right_always: bool
     # Per static analysis only: Is the right side unreachable?
     right_unreachable: bool
+    # Used for expressions that represent a type "X | Y" in some contexts
+    analyzed: TypeAliasExpr | None
+    # If this value expression can also be parsed as a valid type expression,
+    # represents the type denoted by the type expression.
+    # None means "is not a type expression".
+    as_type: NotParsed | mypy.types.Type | None
 
-    def __init__(self, op: str, left: Expression, right: Expression) -> None:
+    def __init__(
+        self, op: str, left: Expression, right: Expression, analyzed: TypeAliasExpr | None = None
+    ) -> None:
         super().__init__()
         self.op = op
         self.left = left
@@ -1872,28 +2452,39 @@ class OpExpr(Expression):
         self.method_type = None
         self.right_always = False
         self.right_unreachable = False
+        self.analyzed = analyzed
+        self.as_type = NotParsed.VALUE
 
     def accept(self, visitor: ExpressionVisitor[T]) -> T:
         return visitor.visit_op_expr(self)
 
 
+# Expression subtypes that could represent the root of a valid type expression.
+#
+# May have an "as_type" attribute to hold the type for a type expression parsed
+# during the SemanticAnalyzer pass.
+MaybeTypeExpression = (IndexExpr, MemberExpr, NameExpr, OpExpr, StrExpr)
+
+
 class ComparisonExpr(Expression):
     """Comparison expression (e.g. a < b > c < d)."""
 
-    __slots__ = ('operators', 'operands', 'method_types')
+    __slots__ = ("operators", "operands", "method_types")
 
-    operators: List[str]
-    operands: List[Expression]
+    __match_args__ = ("operands", "operators")
+
+    operators: list[str]
+    operands: list[Expression]
     # Inferred type for the operator methods (when relevant; None for 'is').
-    method_types: List[Optional["mypy.types.Type"]]
+    method_types: list[mypy.types.Type | None]
 
-    def __init__(self, operators: List[str], operands: List[Expression]) -> None:
+    def __init__(self, operators: list[str], operands: list[Expression]) -> None:
         super().__init__()
         self.operators = operators
         self.operands = operands
         self.method_types = []
 
-    def pairwise(self) -> Iterator[Tuple[str, Expression, Expression]]:
+    def pairwise(self) -> Iterator[tuple[str, Expression, Expression]]:
         """If this comparison expr is "a < b is c == d", yields the sequence
         ("<", a, b), ("is", b, c), ("==", c, d)
         """
@@ -1910,15 +2501,20 @@ class SliceExpr(Expression):
     This is only valid as index in index expressions.
     """
 
-    __slots__ = ('begin_index', 'end_index', 'stride')
+    __slots__ = ("begin_index", "end_index", "stride")
 
-    begin_index: Optional[Expression]
-    end_index: Optional[Expression]
-    stride: Optional[Expression]
+    __match_args__ = ("begin_index", "end_index", "stride")
 
-    def __init__(self, begin_index: Optional[Expression],
-                 end_index: Optional[Expression],
-                 stride: Optional[Expression]) -> None:
+    begin_index: Expression | None
+    end_index: Expression | None
+    stride: Expression | None
+
+    def __init__(
+        self,
+        begin_index: Expression | None,
+        end_index: Expression | None,
+        stride: Expression | None,
+    ) -> None:
         super().__init__()
         self.begin_index = begin_index
         self.end_index = end_index
@@ -1931,12 +2527,14 @@ class SliceExpr(Expression):
 class CastExpr(Expression):
     """Cast expression cast(type, expr)."""
 
-    __slots__ = ('expr', 'type')
+    __slots__ = ("expr", "type")
+
+    __match_args__ = ("expr", "type")
 
     expr: Expression
-    type: "mypy.types.Type"
+    type: mypy.types.Type
 
-    def __init__(self, expr: Expression, typ: 'mypy.types.Type') -> None:
+    def __init__(self, expr: Expression, typ: mypy.types.Type) -> None:
         super().__init__()
         self.expr = expr
         self.type = typ
@@ -1945,14 +2543,34 @@ class CastExpr(Expression):
         return visitor.visit_cast_expr(self)
 
 
+class TypeFormExpr(Expression):
+    """TypeForm(type) expression."""
+
+    __slots__ = ("type",)
+
+    __match_args__ = ("type",)
+
+    type: mypy.types.Type
+
+    def __init__(self, typ: mypy.types.Type) -> None:
+        super().__init__()
+        self.type = typ
+
+    def accept(self, visitor: ExpressionVisitor[T]) -> T:
+        return visitor.visit_type_form_expr(self)
+
+
 class AssertTypeExpr(Expression):
     """Represents a typing.assert_type(expr, type) call."""
-    __slots__ = ('expr', 'type')
+
+    __slots__ = ("expr", "type")
+
+    __match_args__ = ("expr", "type")
 
     expr: Expression
-    type: "mypy.types.Type"
+    type: mypy.types.Type
 
-    def __init__(self, expr: Expression, typ: 'mypy.types.Type') -> None:
+    def __init__(self, expr: Expression, typ: mypy.types.Type) -> None:
         super().__init__()
         self.expr = expr
         self.type = typ
@@ -1964,20 +2582,26 @@ class AssertTypeExpr(Expression):
 class RevealExpr(Expression):
     """Reveal type expression reveal_type(expr) or reveal_locals() expression."""
 
-    __slots__ = ('expr', 'kind', 'local_nodes')
+    __slots__ = ("expr", "kind", "local_nodes", "is_imported")
 
-    expr: Optional[Expression]
+    __match_args__ = ("expr", "kind", "local_nodes", "is_imported")
+
+    expr: Expression | None
     kind: int
-    local_nodes: Optional[List[Var]]
+    local_nodes: list[Var] | None
 
     def __init__(
-            self, kind: int,
-            expr: Optional[Expression] = None,
-            local_nodes: 'Optional[List[Var]]' = None) -> None:
+        self,
+        kind: int,
+        expr: Expression | None = None,
+        local_nodes: list[Var] | None = None,
+        is_imported: bool = False,
+    ) -> None:
         super().__init__()
         self.expr = expr
         self.kind = kind
         self.local_nodes = local_nodes
+        self.is_imported = is_imported
 
     def accept(self, visitor: ExpressionVisitor[T]) -> T:
         return visitor.visit_reveal_expr(self)
@@ -1986,10 +2610,12 @@ class RevealExpr(Expression):
 class SuperExpr(Expression):
     """Expression super().name"""
 
-    __slots__ = ('name', 'info', 'call')
+    __slots__ = ("name", "info", "call")
+
+    __match_args__ = ("name", "call", "info")
 
     name: str
-    info: Optional["TypeInfo"]  # Type that contains this super expression
+    info: TypeInfo | None  # Type that contains this super expression
     call: CallExpr  # The expression super(...)
 
     def __init__(self, name: str, call: CallExpr) -> None:
@@ -2005,13 +2631,16 @@ class SuperExpr(Expression):
 class LambdaExpr(FuncItem, Expression):
     """Lambda expression"""
 
+    __match_args__ = ("arguments", "arg_names", "arg_kinds", "body")
+
     @property
     def name(self) -> str:
-        return '<lambda>'
+        return LAMBDA_NAME
 
     def expr(self) -> Expression:
         """Return the expression (the body) of the lambda."""
-        ret = cast(ReturnStmt, self.body.body[-1])
+        ret = self.body.body[-1]
+        assert isinstance(ret, ReturnStmt)
         expr = ret.expr
         assert expr is not None  # lambda can't have empty body
         return expr
@@ -2026,11 +2655,13 @@ class LambdaExpr(FuncItem, Expression):
 class ListExpr(Expression):
     """List literal expression [...]."""
 
-    __slots__ = ('items',)
+    __slots__ = ("items",)
 
-    items: List[Expression]
+    __match_args__ = ("items",)
 
-    def __init__(self, items: List[Expression]) -> None:
+    items: list[Expression]
+
+    def __init__(self, items: list[Expression]) -> None:
         super().__init__()
         self.items = items
 
@@ -2041,11 +2672,13 @@ class ListExpr(Expression):
 class DictExpr(Expression):
     """Dictionary literal expression {key: value, ...}."""
 
-    __slots__ = ('items',)
+    __slots__ = ("items",)
 
-    items: List[Tuple[Optional[Expression], Expression]]
+    __match_args__ = ("items",)
 
-    def __init__(self, items: List[Tuple[Optional[Expression], Expression]]) -> None:
+    items: list[tuple[Expression | None, Expression]]
+
+    def __init__(self, items: list[tuple[Expression | None, Expression]]) -> None:
         super().__init__()
         self.items = items
 
@@ -2058,11 +2691,13 @@ class TupleExpr(Expression):
 
     Also lvalue sequences (..., ...) and [..., ...]"""
 
-    __slots__ = ('items',)
+    __slots__ = ("items",)
 
-    items: List[Expression]
+    __match_args__ = ("items",)
 
-    def __init__(self, items: List[Expression]) -> None:
+    items: list[Expression]
+
+    def __init__(self, items: list[Expression]) -> None:
         super().__init__()
         self.items = items
 
@@ -2073,11 +2708,13 @@ class TupleExpr(Expression):
 class SetExpr(Expression):
     """Set literal expression {value, ...}."""
 
-    __slots__ = ('items',)
+    __slots__ = ("items",)
 
-    items: List[Expression]
+    __match_args__ = ("items",)
 
-    def __init__(self, items: List[Expression]) -> None:
+    items: list[Expression]
+
+    def __init__(self, items: list[Expression]) -> None:
         super().__init__()
         self.items = items
 
@@ -2088,17 +2725,24 @@ class SetExpr(Expression):
 class GeneratorExpr(Expression):
     """Generator expression ... for ... in ... [ for ...  in ... ] [ if ... ]."""
 
-    __slots__ = ('left_expr', 'sequences', 'condlists', 'is_async', 'indices')
+    __slots__ = ("left_expr", "sequences", "condlists", "is_async", "indices")
+
+    __match_args__ = ("left_expr", "indices", "sequences", "condlists")
 
     left_expr: Expression
-    sequences: List[Expression]
-    condlists: List[List[Expression]]
-    is_async: List[bool]
-    indices: List[Lvalue]
+    sequences: list[Expression]
+    condlists: list[list[Expression]]
+    is_async: list[bool]
+    indices: list[Lvalue]
 
-    def __init__(self, left_expr: Expression, indices: List[Lvalue],
-                 sequences: List[Expression], condlists: List[List[Expression]],
-                 is_async: List[bool]) -> None:
+    def __init__(
+        self,
+        left_expr: Expression,
+        indices: list[Lvalue],
+        sequences: list[Expression],
+        condlists: list[list[Expression]],
+        is_async: list[bool],
+    ) -> None:
         super().__init__()
         self.left_expr = left_expr
         self.sequences = sequences
@@ -2113,7 +2757,9 @@ class GeneratorExpr(Expression):
 class ListComprehension(Expression):
     """List comprehension (e.g. [x + 1 for x in a])"""
 
-    __slots__ = ('generator',)
+    __slots__ = ("generator",)
+
+    __match_args__ = ("generator",)
 
     generator: GeneratorExpr
 
@@ -2128,7 +2774,9 @@ class ListComprehension(Expression):
 class SetComprehension(Expression):
     """Set comprehension (e.g. {x + 1 for x in a})"""
 
-    __slots__ = ('generator',)
+    __slots__ = ("generator",)
+
+    __match_args__ = ("generator",)
 
     generator: GeneratorExpr
 
@@ -2143,18 +2791,26 @@ class SetComprehension(Expression):
 class DictionaryComprehension(Expression):
     """Dictionary comprehension (e.g. {k: v for k, v in a}"""
 
-    __slots__ = ('key', 'value', 'sequences', 'condlists', 'is_async', 'indices')
+    __slots__ = ("key", "value", "sequences", "condlists", "is_async", "indices")
+
+    __match_args__ = ("key", "value", "indices", "sequences", "condlists")
 
     key: Expression
     value: Expression
-    sequences: List[Expression]
-    condlists: List[List[Expression]]
-    is_async: List[bool]
-    indices: List[Lvalue]
+    sequences: list[Expression]
+    condlists: list[list[Expression]]
+    is_async: list[bool]
+    indices: list[Lvalue]
 
-    def __init__(self, key: Expression, value: Expression, indices: List[Lvalue],
-                 sequences: List[Expression], condlists: List[List[Expression]],
-                 is_async: List[bool]) -> None:
+    def __init__(
+        self,
+        key: Expression,
+        value: Expression,
+        indices: list[Lvalue],
+        sequences: list[Expression],
+        condlists: list[list[Expression]],
+        is_async: list[bool],
+    ) -> None:
         super().__init__()
         self.key = key
         self.value = value
@@ -2170,7 +2826,9 @@ class DictionaryComprehension(Expression):
 class ConditionalExpr(Expression):
     """Conditional expression (e.g. x if y else z)"""
 
-    __slots__ = ('cond', 'if_expr', 'else_expr')
+    __slots__ = ("cond", "if_expr", "else_expr")
+
+    __match_args__ = ("if_expr", "cond", "else_expr")
 
     cond: Expression
     if_expr: Expression
@@ -2186,30 +2844,17 @@ class ConditionalExpr(Expression):
         return visitor.visit_conditional_expr(self)
 
 
-class BackquoteExpr(Expression):
-    """Python 2 expression `...`."""
-
-    __slots__ = ('expr',)
-
-    expr: Expression
-
-    def __init__(self, expr: Expression) -> None:
-        super().__init__()
-        self.expr = expr
-
-    def accept(self, visitor: ExpressionVisitor[T]) -> T:
-        return visitor.visit_backquote_expr(self)
-
-
 class TypeApplication(Expression):
     """Type application expr[type, ...]"""
 
-    __slots__ = ('expr', 'types')
+    __slots__ = ("expr", "types")
+
+    __match_args__ = ("expr", "types")
 
     expr: Expression
-    types: List["mypy.types.Type"]
+    types: list[mypy.types.Type]
 
-    def __init__(self, expr: Expression, types: List['mypy.types.Type']) -> None:
+    def __init__(self, expr: Expression, types: list[mypy.types.Type]) -> None:
         super().__init__()
         self.expr = expr
         self.types = types
@@ -2230,18 +2875,25 @@ class TypeApplication(Expression):
 INVARIANT: Final = 0
 COVARIANT: Final = 1
 CONTRAVARIANT: Final = 2
+VARIANCE_NOT_READY: Final = 3  # Variance hasn't been inferred (using Python 3.12 syntax)
 
 
 class TypeVarLikeExpr(SymbolNode, Expression):
-    """Base class for TypeVarExpr and ParamSpecExpr."""
+    """Base class for TypeVarExpr, ParamSpecExpr and TypeVarTupleExpr.
 
-    __slots__ = ('_name', '_fullname', 'upper_bound', 'variance')
+    Note that they are constructed by the semantic analyzer.
+    """
+
+    __slots__ = ("_name", "_fullname", "upper_bound", "default", "variance", "is_new_style")
 
     _name: str
     _fullname: str
     # Upper bound: only subtypes of upper_bound are valid as values. By default
     # this is 'object', meaning no restriction.
-    upper_bound: "mypy.types.Type"
+    upper_bound: mypy.types.Type
+    # Default: used to resolve the TypeVar if the default is not explicitly given.
+    # By default this is 'AnyType(TypeOfAny.from_omitted_generics)'. See PEP 696.
+    default: mypy.types.Type
     # Variance of the type variable. Invariant is the default.
     # TypeVar(..., covariant=True) defines a covariant type variable.
     # TypeVar(..., contravariant=True) defines a contravariant type
@@ -2249,13 +2901,22 @@ class TypeVarLikeExpr(SymbolNode, Expression):
     variance: int
 
     def __init__(
-        self, name: str, fullname: str, upper_bound: 'mypy.types.Type', variance: int = INVARIANT
+        self,
+        name: str,
+        fullname: str,
+        upper_bound: mypy.types.Type,
+        default: mypy.types.Type,
+        variance: int = INVARIANT,
+        is_new_style: bool = False,
+        line: int = -1,
     ) -> None:
-        super().__init__()
+        super().__init__(line=line)
         self._name = name
         self._fullname = fullname
         self.upper_bound = upper_bound
+        self.default = default
         self.variance = variance
+        self.is_new_style = is_new_style
 
     @property
     def name(self) -> str:
@@ -2264,6 +2925,11 @@ class TypeVarLikeExpr(SymbolNode, Expression):
     @property
     def fullname(self) -> str:
         return self._fullname
+
+
+# All types that are both SymbolNodes and Expressions.
+# Use when common children of them are needed.
+SYMBOL_NODE_EXPRESSION_TYPES: Final = (TypeVarLikeExpr,)
 
 
 class TypeVarExpr(TypeVarLikeExpr):
@@ -2278,89 +2944,215 @@ class TypeVarExpr(TypeVarLikeExpr):
      2. a generic function that refers to the type variable in its signature.
     """
 
-    __slots__ = ('values',)
+    __slots__ = ("values",)
+
+    __match_args__ = ("name", "values", "upper_bound", "default")
 
     # Value restriction: only types in the list are valid as values. If the
     # list is empty, there is no restriction.
-    values: List["mypy.types.Type"]
+    values: list[mypy.types.Type]
 
-    def __init__(self, name: str, fullname: str,
-                 values: List['mypy.types.Type'],
-                 upper_bound: 'mypy.types.Type',
-                 variance: int = INVARIANT) -> None:
-        super().__init__(name, fullname, upper_bound, variance)
+    def __init__(
+        self,
+        name: str,
+        fullname: str,
+        values: list[mypy.types.Type],
+        upper_bound: mypy.types.Type,
+        default: mypy.types.Type,
+        variance: int = INVARIANT,
+        is_new_style: bool = False,
+        line: int = -1,
+    ) -> None:
+        super().__init__(name, fullname, upper_bound, default, variance, is_new_style, line=line)
         self.values = values
 
     def accept(self, visitor: ExpressionVisitor[T]) -> T:
         return visitor.visit_type_var_expr(self)
 
     def serialize(self) -> JsonDict:
-        return {'.class': 'TypeVarExpr',
-                'name': self._name,
-                'fullname': self._fullname,
-                'values': [t.serialize() for t in self.values],
-                'upper_bound': self.upper_bound.serialize(),
-                'variance': self.variance,
-                }
+        return {
+            ".class": "TypeVarExpr",
+            "name": self._name,
+            "fullname": self._fullname,
+            "values": [t.serialize() for t in self.values],
+            "upper_bound": self.upper_bound.serialize(),
+            "default": self.default.serialize(),
+            "variance": self.variance,
+        }
 
     @classmethod
-    def deserialize(cls, data: JsonDict) -> 'TypeVarExpr':
-        assert data['.class'] == 'TypeVarExpr'
-        return TypeVarExpr(data['name'],
-                           data['fullname'],
-                           [mypy.types.deserialize_type(v) for v in data['values']],
-                           mypy.types.deserialize_type(data['upper_bound']),
-                           data['variance'])
+    def deserialize(cls, data: JsonDict) -> TypeVarExpr:
+        assert data[".class"] == "TypeVarExpr"
+        return TypeVarExpr(
+            data["name"],
+            data["fullname"],
+            [mypy.types.deserialize_type(v) for v in data["values"]],
+            mypy.types.deserialize_type(data["upper_bound"]),
+            mypy.types.deserialize_type(data["default"]),
+            data["variance"],
+        )
+
+    def write(self, data: WriteBuffer) -> None:
+        write_tag(data, TYPE_VAR_EXPR)
+        write_str(data, self._name)
+        write_str(data, self._fullname)
+        mypy.types.write_type_list(data, self.values)
+        self.upper_bound.write(data)
+        self.default.write(data)
+        write_int(data, self.variance)
+        write_tag(data, END_TAG)
+
+    @classmethod
+    def read(cls, data: ReadBuffer) -> TypeVarExpr:
+        ret = TypeVarExpr(
+            read_str(data),
+            read_str(data),
+            mypy.types.read_type_list(data),
+            mypy.types.read_type(data),
+            mypy.types.read_type(data),
+            read_int(data),
+        )
+        assert read_tag(data) == END_TAG
+        return ret
 
 
 class ParamSpecExpr(TypeVarLikeExpr):
     __slots__ = ()
+
+    __match_args__ = ("name", "upper_bound", "default")
 
     def accept(self, visitor: ExpressionVisitor[T]) -> T:
         return visitor.visit_paramspec_expr(self)
 
     def serialize(self) -> JsonDict:
         return {
-            '.class': 'ParamSpecExpr',
-            'name': self._name,
-            'fullname': self._fullname,
-            'upper_bound': self.upper_bound.serialize(),
-            'variance': self.variance,
+            ".class": "ParamSpecExpr",
+            "name": self._name,
+            "fullname": self._fullname,
+            "upper_bound": self.upper_bound.serialize(),
+            "default": self.default.serialize(),
+            "variance": self.variance,
         }
 
     @classmethod
-    def deserialize(cls, data: JsonDict) -> 'ParamSpecExpr':
-        assert data['.class'] == 'ParamSpecExpr'
+    def deserialize(cls, data: JsonDict) -> ParamSpecExpr:
+        assert data[".class"] == "ParamSpecExpr"
         return ParamSpecExpr(
-            data['name'],
-            data['fullname'],
-            mypy.types.deserialize_type(data['upper_bound']),
-            data['variance']
+            data["name"],
+            data["fullname"],
+            mypy.types.deserialize_type(data["upper_bound"]),
+            mypy.types.deserialize_type(data["default"]),
+            data["variance"],
         )
+
+    def write(self, data: WriteBuffer) -> None:
+        write_tag(data, PARAM_SPEC_EXPR)
+        write_str(data, self._name)
+        write_str(data, self._fullname)
+        self.upper_bound.write(data)
+        self.default.write(data)
+        write_int(data, self.variance)
+        write_tag(data, END_TAG)
+
+    @classmethod
+    def read(cls, data: ReadBuffer) -> ParamSpecExpr:
+        ret = ParamSpecExpr(
+            read_str(data),
+            read_str(data),
+            mypy.types.read_type(data),
+            mypy.types.read_type(data),
+            read_int(data),
+        )
+        assert read_tag(data) == END_TAG
+        return ret
+
+
+class TypeVarTupleExpr(TypeVarLikeExpr):
+    """Type variable tuple expression TypeVarTuple(...)."""
+
+    __slots__ = "tuple_fallback"
+
+    tuple_fallback: mypy.types.Instance
+
+    __match_args__ = ("name", "upper_bound", "default")
+
+    def __init__(
+        self,
+        name: str,
+        fullname: str,
+        upper_bound: mypy.types.Type,
+        tuple_fallback: mypy.types.Instance,
+        default: mypy.types.Type,
+        variance: int = INVARIANT,
+        is_new_style: bool = False,
+        line: int = -1,
+    ) -> None:
+        super().__init__(name, fullname, upper_bound, default, variance, is_new_style, line=line)
+        self.tuple_fallback = tuple_fallback
+
+    def accept(self, visitor: ExpressionVisitor[T]) -> T:
+        return visitor.visit_type_var_tuple_expr(self)
+
+    def serialize(self) -> JsonDict:
+        return {
+            ".class": "TypeVarTupleExpr",
+            "name": self._name,
+            "fullname": self._fullname,
+            "upper_bound": self.upper_bound.serialize(),
+            "tuple_fallback": self.tuple_fallback.serialize(),
+            "default": self.default.serialize(),
+            "variance": self.variance,
+        }
+
+    @classmethod
+    def deserialize(cls, data: JsonDict) -> TypeVarTupleExpr:
+        assert data[".class"] == "TypeVarTupleExpr"
+        return TypeVarTupleExpr(
+            data["name"],
+            data["fullname"],
+            mypy.types.deserialize_type(data["upper_bound"]),
+            mypy.types.Instance.deserialize(data["tuple_fallback"]),
+            mypy.types.deserialize_type(data["default"]),
+            data["variance"],
+        )
+
+    def write(self, data: WriteBuffer) -> None:
+        write_tag(data, TYPE_VAR_TUPLE_EXPR)
+        self.tuple_fallback.write(data)
+        write_str(data, self._name)
+        write_str(data, self._fullname)
+        self.upper_bound.write(data)
+        self.default.write(data)
+        write_int(data, self.variance)
+        write_tag(data, END_TAG)
+
+    @classmethod
+    def read(cls, data: ReadBuffer) -> TypeVarTupleExpr:
+        assert read_tag(data) == mypy.types.INSTANCE
+        fallback = mypy.types.Instance.read(data)
+        ret = TypeVarTupleExpr(
+            read_str(data),
+            read_str(data),
+            mypy.types.read_type(data),
+            fallback,
+            mypy.types.read_type(data),
+            read_int(data),
+        )
+        assert read_tag(data) == END_TAG
+        return ret
 
 
 class TypeAliasExpr(Expression):
     """Type alias expression (rvalue)."""
 
-    __slots__ = ('type', 'tvars', 'no_args', 'node')
+    __slots__ = ("node",)
 
-    # The target type.
-    type: "mypy.types.Type"
-    # Names of unbound type variables used to define the alias
-    tvars: List[str]
-    # Whether this alias was defined in bare form. Used to distinguish
-    # between
-    #     A = List
-    # and
-    #     A = List[Any]
-    no_args: bool
-    node: 'TypeAlias'
+    __match_args__ = ("node",)
 
-    def __init__(self, node: 'TypeAlias') -> None:
+    node: TypeAlias
+
+    def __init__(self, node: TypeAlias) -> None:
         super().__init__()
-        self.type = node.target
-        self.tvars = node.alias_tvars
-        self.no_args = node.no_args
         self.node = node
 
     def accept(self, visitor: ExpressionVisitor[T]) -> T:
@@ -2370,14 +3162,16 @@ class TypeAliasExpr(Expression):
 class NamedTupleExpr(Expression):
     """Named tuple expression namedtuple(...) or NamedTuple(...)."""
 
-    __slots__ = ('info', 'is_typed')
+    __slots__ = ("info", "is_typed")
+
+    __match_args__ = ("info",)
 
     # The class representation of this named tuple (its tuple_type attribute contains
     # the tuple item types)
-    info: "TypeInfo"
-    is_typed: bool  # whether this class was created with typing.NamedTuple
+    info: TypeInfo
+    is_typed: bool  # whether this class was created with typing(_extensions).NamedTuple
 
-    def __init__(self, info: 'TypeInfo', is_typed: bool = False) -> None:
+    def __init__(self, info: TypeInfo, is_typed: bool = False) -> None:
         super().__init__()
         self.info = info
         self.is_typed = is_typed
@@ -2389,12 +3183,14 @@ class NamedTupleExpr(Expression):
 class TypedDictExpr(Expression):
     """Typed dict expression TypedDict(...)."""
 
-    __slots__ = ('info',)
+    __slots__ = ("info",)
+
+    __match_args__ = ("info",)
 
     # The class representation of this typed dict
-    info: "TypeInfo"
+    info: TypeInfo
 
-    def __init__(self, info: 'TypeInfo') -> None:
+    def __init__(self, info: TypeInfo) -> None:
         super().__init__()
         self.info = info
 
@@ -2405,16 +3201,17 @@ class TypedDictExpr(Expression):
 class EnumCallExpr(Expression):
     """Named tuple expression Enum('name', 'val1 val2 ...')."""
 
-    __slots__ = ('info', 'items', 'values')
+    __slots__ = ("info", "items", "values")
+
+    __match_args__ = ("info", "items", "values")
 
     # The class representation of this enumerated type
-    info: "TypeInfo"
+    info: TypeInfo
     # The item names (for debugging)
-    items: List[str]
-    values: List[Optional[Expression]]
+    items: list[str]
+    values: list[Expression | None]
 
-    def __init__(self, info: 'TypeInfo', items: List[str],
-                 values: List[Optional[Expression]]) -> None:
+    def __init__(self, info: TypeInfo, items: list[str], values: list[Expression | None]) -> None:
         super().__init__()
         self.info = info
         self.items = items
@@ -2427,11 +3224,11 @@ class EnumCallExpr(Expression):
 class PromoteExpr(Expression):
     """Ducktype class decorator expression _promote(...)."""
 
-    __slots__ = ('type',)
+    __slots__ = ("type",)
 
-    type: "mypy.types.Type"
+    type: mypy.types.ProperType
 
-    def __init__(self, type: 'mypy.types.Type') -> None:
+    def __init__(self, type: mypy.types.ProperType) -> None:
         super().__init__()
         self.type = type
 
@@ -2442,16 +3239,19 @@ class PromoteExpr(Expression):
 class NewTypeExpr(Expression):
     """NewType expression NewType(...)."""
 
-    __slots__ = ('name', 'old_type', 'info')
+    __slots__ = ("name", "old_type", "info")
+
+    __match_args__ = ("name", "old_type", "info")
 
     name: str
     # The base type (the second argument to NewType)
-    old_type: Optional["mypy.types.Type"]
+    old_type: mypy.types.Type | None
     # The synthesized class representing the new type (inherits old_type)
-    info: Optional["TypeInfo"]
+    info: TypeInfo | None
 
-    def __init__(self, name: str, old_type: 'Optional[mypy.types.Type]', line: int,
-                 column: int) -> None:
+    def __init__(
+        self, name: str, old_type: mypy.types.Type | None, line: int, column: int
+    ) -> None:
         super().__init__(line=line, column=column)
         self.name = name
         self.old_type = old_type
@@ -2464,7 +3264,9 @@ class NewTypeExpr(Expression):
 class AwaitExpr(Expression):
     """Await expression (await ...)."""
 
-    __slots__ = ('expr',)
+    __slots__ = ("expr",)
+
+    __match_args__ = ("expr",)
 
     expr: Expression
 
@@ -2487,18 +3289,16 @@ class TempNode(Expression):
     some fixed type.
     """
 
-    __slots__ = ('type', 'no_rhs')
+    __slots__ = ("type", "no_rhs")
 
-    type: "mypy.types.Type"
+    type: mypy.types.Type
     # Is this TempNode used to indicate absence of a right hand side in an annotated assignment?
     # (e.g. for 'x: int' the rvalue is TempNode(AnyType(TypeOfAny.special_form), no_rhs=True))
     no_rhs: bool
 
-    def __init__(self,
-                 typ: 'mypy.types.Type',
-                 no_rhs: bool = False,
-                 *,
-                 context: Optional[Context] = None) -> None:
+    def __init__(
+        self, typ: mypy.types.Type, no_rhs: bool = False, *, context: Context | None = None
+    ) -> None:
         """Construct a dummy node; optionally borrow line/column from context object."""
         super().__init__()
         self.type = typ
@@ -2508,10 +3308,33 @@ class TempNode(Expression):
             self.column = context.column
 
     def __repr__(self) -> str:
-        return 'TempNode:%d(%s)' % (self.line, str(self.type))
+        return "TempNode:%d(%s)" % (self.line, str(self.type))
 
     def accept(self, visitor: ExpressionVisitor[T]) -> T:
         return visitor.visit_temp_node(self)
+
+
+# Special attributes not collected as protocol members by Python 3.12
+# See typing._SPECIAL_NAMES
+EXCLUDED_PROTOCOL_ATTRIBUTES: Final = frozenset(
+    {
+        "__abstractmethods__",
+        "__annotations__",
+        "__dict__",
+        "__doc__",
+        "__init__",
+        "__module__",
+        "__new__",
+        "__slots__",
+        "__subclasshook__",
+        "__weakref__",
+        "__class_getitem__",  # Since Python 3.9
+    }
+)
+
+# Attributes that can optionally be defined in the body of a subclass of
+# enum.Enum but are removed from the class __dict__ by EnumMeta.
+EXCLUDED_ENUM_ATTRIBUTES: Final = frozenset({"_ignore_", "_order_", "__order__"})
 
 
 class TypeInfo(SymbolNode):
@@ -2528,16 +3351,52 @@ class TypeInfo(SymbolNode):
     """
 
     __slots__ = (
-        '_fullname', 'module_name', 'defn', 'mro', '_mro_refs', 'bad_mro', 'is_final',
-        'declared_metaclass', 'metaclass_type', 'names', 'is_abstract',
-        'is_protocol', 'runtime_protocol', 'abstract_attributes',
-        'deletable_attributes', 'slots', 'assuming', 'assuming_proper',
-        'inferring', 'is_enum', 'fallback_to_any', 'type_vars', 'has_param_spec_type',
-        'bases', '_promote', 'tuple_type', 'is_named_tuple', 'typeddict_type',
-        'is_newtype', 'is_intersection', 'metadata',
+        "_fullname",
+        "module_name",
+        "defn",
+        "mro",
+        "_mro_refs",
+        "bad_mro",
+        "is_final",
+        "is_disjoint_base",
+        "declared_metaclass",
+        "metaclass_type",
+        "names",
+        "is_abstract",
+        "is_protocol",
+        "runtime_protocol",
+        "abstract_attributes",
+        "deletable_attributes",
+        "slots",
+        "assuming",
+        "assuming_proper",
+        "inferring",
+        "is_enum",
+        "fallback_to_any",
+        "meta_fallback_to_any",
+        "type_vars",
+        "has_param_spec_type",
+        "bases",
+        "_promote",
+        "tuple_type",
+        "special_alias",
+        "is_named_tuple",
+        "typeddict_type",
+        "is_newtype",
+        "is_intersection",
+        "metadata",
+        "alt_promote",
+        "has_type_var_tuple_type",
+        "type_var_tuple_prefix",
+        "type_var_tuple_suffix",
+        "self_type",
+        "dataclass_transform_spec",
+        "is_type_check_only",
+        "deprecated",
+        "type_object_type",
     )
 
-    _fullname: Bogus[str]  # Fully qualified name
+    _fullname: str  # Fully qualified name
     # Fully qualified name for the module this type was defined in. This
     # information is also in the fullname, but is harder to extract in the
     # case of nested class definitions.
@@ -2545,26 +3404,29 @@ class TypeInfo(SymbolNode):
     defn: ClassDef  # Corresponding ClassDef
     # Method Resolution Order: the order of looking up attributes. The first
     # value always to refers to this class.
-    mro: List["TypeInfo"]
+    mro: list[TypeInfo]
     # Used to stash the names of the mro classes temporarily between
     # deserialization and fixup. See deserialize() for why.
-    _mro_refs: Optional[List[str]]
+    _mro_refs: list[str] | None
     bad_mro: bool  # Could not construct full MRO
     is_final: bool
+    is_disjoint_base: bool
 
-    declared_metaclass: Optional["mypy.types.Instance"]
-    metaclass_type: Optional["mypy.types.Instance"]
+    declared_metaclass: mypy.types.Instance | None
+    metaclass_type: mypy.types.Instance | None
 
-    names: "SymbolTable"  # Names defined directly in this type
-    is_abstract: bool                      # Does the class have any abstract attributes?
-    is_protocol: bool                      # Is this a protocol class?
-    runtime_protocol: bool                 # Does this protocol support isinstance checks?
-    abstract_attributes: List[str]
-    deletable_attributes: List[str]  # Used by mypyc only
+    names: SymbolTable  # Names defined directly in this type
+    is_abstract: bool  # Does the class have any abstract attributes?
+    is_protocol: bool  # Is this a protocol class?
+    runtime_protocol: bool  # Does this protocol support isinstance checks?
+    # List of names of abstract attributes together with their abstract status.
+    # The abstract status must be one of `NOT_ABSTRACT`, `IS_ABSTRACT`, `IMPLICITLY_ABSTRACT`.
+    abstract_attributes: list[tuple[str, int]]
+    deletable_attributes: list[str]  # Used by mypyc only
     # Does this type have concrete `__slots__` defined?
     # If class does not have `__slots__` defined then it is `None`,
     # if it has empty `__slots__` then it is an empty set.
-    slots: Optional[Set[str]]
+    slots: set[str] | None
 
     # The attributes 'assuming' and 'assuming_proper' represent structural subtype matrices.
     #
@@ -2578,7 +3440,7 @@ class TypeInfo(SymbolNode):
     # in corresponding column. This matrix typically starts filled with all 1's and
     # a typechecker tries to "disprove" every subtyping relation using atomic (or nominal) types.
     # However, we don't want to keep this huge global state. Instead, we keep the subtype
-    # information in the form of list of pairs (subtype, supertype) shared by all 'Instance's
+    # information in the form of list of pairs (subtype, supertype) shared by all Instances
     # with given supertype's TypeInfo. When we enter a subtype check we push a pair in this list
     # thus assuming that we started with 1 in corresponding matrix element. Such algorithm allows
     # to treat recursive and mutually recursive protocols and other kinds of complex situations.
@@ -2586,10 +3448,10 @@ class TypeInfo(SymbolNode):
     # If concurrent/parallel type checking will be added in future,
     # then there should be one matrix per thread/process to avoid false negatives
     # during the type checking phase.
-    assuming: List[Tuple["mypy.types.Instance", "mypy.types.Instance"]]
-    assuming_proper: List[Tuple["mypy.types.Instance", "mypy.types.Instance"]]
+    assuming: list[tuple[mypy.types.Instance, mypy.types.Instance]]
+    assuming_proper: list[tuple[mypy.types.Instance, mypy.types.Instance]]
     # Ditto for temporary 'inferring' stack of recursive constraint inference.
-    # It contains Instance's of protocol types that appeared as an argument to
+    # It contains Instances of protocol types that appeared as an argument to
     # constraints.infer_constraints(). We need 'inferring' to avoid infinite recursion for
     # recursive and mutually recursive protocols.
     #
@@ -2597,7 +3459,7 @@ class TypeInfo(SymbolNode):
     # since this would require to pass them in many dozens of calls. In particular,
     # there is a dependency infer_constraint -> is_subtype -> is_callable_subtype ->
     # -> infer_constraints.
-    inferring: List["mypy.types.Instance"]
+    inferring: list[mypy.types.Instance]
     # 'inferring' and 'assuming' can't be made sets, since we need to use
     # is_same_type to correctly treat unions.
 
@@ -2611,36 +3473,50 @@ class TypeInfo(SymbolNode):
     # (and __setattr__), but without the __getattr__ method.
     fallback_to_any: bool
 
+    # Same as above but for cases where metaclass has type Any. This will suppress
+    # all attribute errors only for *class object* access.
+    meta_fallback_to_any: bool
+
     # Information related to type annotations.
 
     # Generic type variable names (full names)
-    type_vars: List[str]
+    type_vars: list[str]
 
     # Whether this class has a ParamSpec type variable
     has_param_spec_type: bool
 
     # Direct base classes.
-    bases: List["mypy.types.Instance"]
+    bases: list[mypy.types.Instance]
 
     # Another type which this type will be treated as a subtype of,
     # even though it's not a subclass in Python.  The non-standard
     # `@_promote` decorator introduces this, and there are also
     # several builtin examples, in particular `int` -> `float`.
-    _promote: Optional["mypy.types.Type"]
+    _promote: list[mypy.types.ProperType]
+
+    # This is used for promoting native integer types such as 'i64' to
+    # 'int'. (_promote is used for the other direction.) This only
+    # supports one-step promotions (e.g., i64 -> int, not
+    # i64 -> int -> float, and this isn't used to promote in joins.
+    #
+    # This results in some unintuitive results, such as that even
+    # though i64 is compatible with int and int is compatible with
+    # float, i64 is *not* compatible with float.
+    alt_promote: mypy.types.Instance | None
 
     # Representation of a Tuple[...] base class, if the class has any
     # (e.g., for named tuples). If this is not None, the actual Type
     # object used for this class is not an Instance but a TupleType;
     # the corresponding Instance is set as the fallback type of the
     # tuple type.
-    tuple_type: Optional["mypy.types.TupleType"]
+    tuple_type: mypy.types.TupleType | None
 
     # Is this a named tuple type?
     is_named_tuple: bool
 
     # If this class is defined by the TypedDict type constructor,
     # then this is not None.
-    typeddict_type: Optional["mypy.types.TypedDictType"]
+    typeddict_type: mypy.types.TypedDictType | None
 
     # Is this a newtype type?
     is_newtype: bool
@@ -2650,15 +3526,50 @@ class TypeInfo(SymbolNode):
 
     # This is a dictionary that will be serialized and un-serialized as is.
     # It is useful for plugins to add their data to save in the cache.
-    metadata: Dict[str, JsonDict]
+    metadata: dict[str, JsonDict]
+
+    # Store type alias representing this type (for named tuples and TypedDicts).
+    # Although definitions of these types are stored in symbol tables as TypeInfo,
+    # when a type analyzer will find them, it should construct a TupleType, or
+    # a TypedDict type. However, we can't use the plain types, since if the definition
+    # is recursive, this will create an actual recursive structure of types (i.e. as
+    # internal Python objects) causing infinite recursions everywhere during type checking.
+    # To overcome this, we create a TypeAlias node, that will point to these types.
+    # We store this node in the `special_alias` attribute, because it must be the same node
+    # in case we are doing multiple semantic analysis passes.
+    special_alias: TypeAlias | None
+
+    # Shared type variable for typing.Self in this class (if used, otherwise None).
+    self_type: mypy.types.TypeVarType | None
+
+    # Added if the corresponding class is directly decorated with `typing.dataclass_transform`
+    dataclass_transform_spec: DataclassTransformSpec | None
+
+    # Is set to `True` when class is decorated with `@typing.type_check_only`
+    is_type_check_only: bool
+
+    # The type's deprecation message (in case it is deprecated)
+    deprecated: str | None
+
+    # Cached value of class constructor type, i.e. the type of class object when it
+    # appears in runtime context.
+    type_object_type: mypy.types.FunctionLike | None
 
     FLAGS: Final = [
-        'is_abstract', 'is_enum', 'fallback_to_any', 'is_named_tuple',
-        'is_newtype', 'is_protocol', 'runtime_protocol', 'is_final',
-        'is_intersection',
+        "is_abstract",
+        "is_enum",
+        "fallback_to_any",
+        "meta_fallback_to_any",
+        "is_named_tuple",
+        "is_newtype",
+        "is_protocol",
+        "runtime_protocol",
+        "is_final",
+        "is_disjoint_base",
+        "is_intersection",
     ]
 
-    def __init__(self, names: 'SymbolTable', defn: ClassDef, module_name: str) -> None:
+    def __init__(self, names: SymbolTable, defn: ClassDef, module_name: str) -> None:
         """Initialize a TypeInfo."""
         super().__init__()
         self._fullname = defn.fullname
@@ -2667,6 +3578,7 @@ class TypeInfo(SymbolNode):
         self.module_name = module_name
         self.type_vars = []
         self.has_param_spec_type = False
+        self.has_type_var_tuple_type = False
         self.bases = []
         self.mro = []
         self._mro_refs = None
@@ -2682,23 +3594,40 @@ class TypeInfo(SymbolNode):
         self.inferring = []
         self.is_protocol = False
         self.runtime_protocol = False
+        self.type_var_tuple_prefix: int | None = None
+        self.type_var_tuple_suffix: int | None = None
         self.add_type_vars()
         self.is_final = False
+        self.is_disjoint_base = False
         self.is_enum = False
         self.fallback_to_any = False
-        self._promote = None
+        self.meta_fallback_to_any = False
+        self._promote = []
+        self.alt_promote = None
         self.tuple_type = None
+        self.special_alias = None
         self.is_named_tuple = False
         self.typeddict_type = None
         self.is_newtype = False
         self.is_intersection = False
         self.metadata = {}
+        self.self_type = None
+        self.dataclass_transform_spec = None
+        self.is_type_check_only = False
+        self.deprecated = None
+        self.type_object_type = None
 
     def add_type_vars(self) -> None:
+        self.has_type_var_tuple_type = False
         if self.defn.type_vars:
-            for vd in self.defn.type_vars:
+            for i, vd in enumerate(self.defn.type_vars):
                 if isinstance(vd, mypy.types.ParamSpecType):
                     self.has_param_spec_type = True
+                if isinstance(vd, mypy.types.TypeVarTupleType):
+                    assert not self.has_type_var_tuple_type
+                    self.has_type_var_tuple_type = True
+                    self.type_var_tuple_prefix = i
+                    self.type_var_tuple_suffix = len(self.defn.type_vars) - i - 1
                 self.type_vars.append(vd.name)
 
     @property
@@ -2707,39 +3636,96 @@ class TypeInfo(SymbolNode):
         return self.defn.name
 
     @property
-    def fullname(self) -> Bogus[str]:
+    def fullname(self) -> str:
         return self._fullname
 
     def is_generic(self) -> bool:
         """Is the type generic (i.e. does it have type variables)?"""
         return len(self.type_vars) > 0
 
-    def get(self, name: str) -> 'Optional[SymbolTableNode]':
+    def get(self, name: str) -> SymbolTableNode | None:
         for cls in self.mro:
             n = cls.names.get(name)
             if n:
                 return n
         return None
 
-    def get_containing_type_info(self, name: str) -> 'Optional[TypeInfo]':
+    def get_containing_type_info(self, name: str) -> TypeInfo | None:
         for cls in self.mro:
             if name in cls.names:
                 return cls
         return None
 
     @property
-    def protocol_members(self) -> List[str]:
+    def protocol_members(self) -> list[str]:
         # Protocol members are names of all attributes/methods defined in a protocol
         # and in all its supertypes (except for 'object').
-        members: Set[str] = set()
+        members: set[str] = set()
         assert self.mro, "This property can be only accessed after MRO is (re-)calculated"
         for base in self.mro[:-1]:  # we skip "object" since everyone implements it
             if base.is_protocol:
-                for name in base.names:
+                for name, node in base.names.items():
+                    if isinstance(node.node, (TypeAlias, TypeVarExpr, MypyFile)):
+                        # These are auxiliary definitions (and type aliases are prohibited).
+                        continue
+                    if name in EXCLUDED_PROTOCOL_ATTRIBUTES:
+                        continue
                     members.add(name)
-        return sorted(list(members))
+        return sorted(members)
 
-    def __getitem__(self, name: str) -> 'SymbolTableNode':
+    @property
+    def enum_members(self) -> list[str]:
+        # TODO: cache the results?
+        members = []
+        for name, sym in self.names.items():
+            # Case 1:
+            #
+            # class MyEnum(Enum):
+            #     @member
+            #     def some(self): ...
+            if isinstance(sym.node, Decorator):
+                if any(
+                    dec.fullname == "enum.member"
+                    for dec in sym.node.decorators
+                    if isinstance(dec, RefExpr)
+                ):
+                    members.append(name)
+                    continue
+            # Case 2:
+            #
+            # class MyEnum(Enum):
+            #     x = 1
+            #
+            # Case 3:
+            #
+            # class MyEnum(Enum):
+            #     class Other: ...
+            elif isinstance(sym.node, (Var, TypeInfo)):
+                if (
+                    # TODO: properly support ignored names from `_ignore_`
+                    name in EXCLUDED_ENUM_ATTRIBUTES
+                    or is_sunder(name)
+                    or name.startswith("__")  # dunder and private
+                ):
+                    continue  # name is excluded
+
+                if isinstance(sym.node, Var):
+                    if not sym.node.has_explicit_value:
+                        continue  # unannotated value not a member
+
+                    typ = mypy.types.get_proper_type(sym.node.type)
+                    if (
+                        isinstance(typ, mypy.types.FunctionLike) and not typ.is_type_obj()
+                    ) or (  # explicit `@member` is required
+                        isinstance(typ, mypy.types.Instance)
+                        and typ.type.fullname == "enum.nonmember"
+                    ):
+                        continue  # name is not a member
+
+                members.append(name)
+        return members
+
+    def __getitem__(self, name: str) -> SymbolTableNode:
         n = self.get(name)
         if n:
             return n
@@ -2747,7 +3733,7 @@ class TypeInfo(SymbolNode):
             raise KeyError(name)
 
     def __repr__(self) -> str:
-        return '<TypeInfo %s>' % self.fullname
+        return f"<TypeInfo {self.fullname}>"
 
     def __bool__(self) -> bool:
         # We defined this here instead of just overriding it in
@@ -2758,36 +3744,93 @@ class TypeInfo(SymbolNode):
     def has_readable_member(self, name: str) -> bool:
         return self.get(name) is not None
 
-    def get_method(self, name: str) -> Union[FuncBase, Decorator, None]:
+    def get_method(self, name: str) -> FuncBase | Decorator | None:
         for cls in self.mro:
             if name in cls.names:
                 node = cls.names[name].node
-                if isinstance(node, FuncBase):
-                    return node
-                elif isinstance(node, Decorator):  # Two `if`s make `mypyc` happy
-                    return node
-                else:
-                    return None
+            elif possible_redefinitions := sorted(
+                [n for n in cls.names.keys() if n.startswith(f"{name}-redefinition")]
+            ):
+                node = cls.names[possible_redefinitions[-1]].node
+            else:
+                continue
+            if isinstance(node, SYMBOL_FUNCBASE_TYPES):
+                return node
+            elif isinstance(node, Decorator):  # Two `if`s make `mypyc` happy
+                return node
+            else:
+                return None
         return None
 
-    def calculate_metaclass_type(self) -> 'Optional[mypy.types.Instance]':
+    def calculate_metaclass_type(self) -> mypy.types.Instance | None:
         declared = self.declared_metaclass
-        if declared is not None and not declared.type.has_base('builtins.type'):
+        if declared is not None and not declared.type.has_base("builtins.type"):
             return declared
-        if self._fullname == 'builtins.type':
+        if self._fullname == "builtins.type":
             return mypy.types.Instance(self, [])
-        candidates = [s.declared_metaclass
-                      for s in self.mro
-                      if s.declared_metaclass is not None
-                      and s.declared_metaclass.type is not None]
-        for c in candidates:
-            if all(other.type in c.type.mro for other in candidates):
-                return c
+
+        winner = declared
+        for super_class in self.mro[1:]:
+            super_meta = super_class.declared_metaclass
+            if super_meta is None or super_meta.type is None:
+                continue
+            if winner is None:
+                winner = super_meta
+                continue
+            if winner.type.has_base(super_meta.type.fullname):
+                continue
+            if super_meta.type.has_base(winner.type.fullname):
+                winner = super_meta
+                continue
+            # metaclass conflict
+            winner = None
+            break
+
+        return winner
+
+    def explain_metaclass_conflict(self) -> str | None:
+        # Compare to logic in calculate_metaclass_type
+        declared = self.declared_metaclass
+        if declared is not None and not declared.type.has_base("builtins.type"):
+            return None
+        if self._fullname == "builtins.type":
+            return None
+
+        winner = declared
+        if declared is None:
+            resolution_steps = []
+        else:
+            resolution_steps = [f'"{declared.type.fullname}" (metaclass of "{self.fullname}")']
+        for super_class in self.mro[1:]:
+            super_meta = super_class.declared_metaclass
+            if super_meta is None or super_meta.type is None:
+                continue
+            if winner is None:
+                winner = super_meta
+                resolution_steps.append(
+                    f'"{winner.type.fullname}" (metaclass of "{super_class.fullname}")'
+                )
+                continue
+            if winner.type.has_base(super_meta.type.fullname):
+                continue
+            if super_meta.type.has_base(winner.type.fullname):
+                winner = super_meta
+                resolution_steps.append(
+                    f'"{winner.type.fullname}" (metaclass of "{super_class.fullname}")'
+                )
+                continue
+            # metaclass conflict
+            conflict = f'"{super_meta.type.fullname}" (metaclass of "{super_class.fullname}")'
+            return f"{' > '.join(resolution_steps)} conflicts with {conflict}"
+
         return None
 
-    def is_metaclass(self) -> bool:
-        return (self.has_base('builtins.type') or self.fullname == 'abc.ABCMeta' or
-                self.fallback_to_any)
+    def is_metaclass(self, *, precise: bool = False) -> bool:
+        return (
+            self.has_base("builtins.type")
+            or self.fullname == "abc.ABCMeta"
+            or (self.fallback_to_any and not precise)
+        )
 
     def has_base(self, fullname: str) -> bool:
         """Return True if type has a base type with the specified name.
@@ -2799,104 +3842,147 @@ class TypeInfo(SymbolNode):
                 return True
         return False
 
-    def direct_base_classes(self) -> 'List[TypeInfo]':
+    def direct_base_classes(self) -> list[TypeInfo]:
         """Return a direct base classes.
 
         Omit base classes of other base classes.
         """
         return [base.type for base in self.bases]
 
+    def update_tuple_type(self, typ: mypy.types.TupleType) -> None:
+        """Update tuple_type and special_alias as needed."""
+        self.tuple_type = typ
+        alias = TypeAlias.from_tuple_type(self)
+        if not self.special_alias:
+            self.special_alias = alias
+        else:
+            self.special_alias.target = alias.target
+            # Invalidate recursive status cache in case it was previously set.
+            self.special_alias._is_recursive = None
+
+    def update_typeddict_type(self, typ: mypy.types.TypedDictType) -> None:
+        """Update typeddict_type and special_alias as needed."""
+        self.typeddict_type = typ
+        alias = TypeAlias.from_typeddict_type(self)
+        if not self.special_alias:
+            self.special_alias = alias
+        else:
+            self.special_alias.target = alias.target
+            # Invalidate recursive status cache in case it was previously set.
+            self.special_alias._is_recursive = None
+
     def __str__(self) -> str:
         """Return a string representation of the type.
 
         This includes the most important information about the type.
         """
-        return self.dump()
+        options = Options()
+        return self.dump(
+            str_conv=mypy.strconv.StrConv(options=options),
+            type_str_conv=mypy.types.TypeStrVisitor(options=options),
+        )
 
-    def dump(self,
-             str_conv: 'Optional[mypy.strconv.StrConv]' = None,
-             type_str_conv: 'Optional[mypy.types.TypeStrVisitor]' = None) -> str:
+    def dump(
+        self, str_conv: mypy.strconv.StrConv, type_str_conv: mypy.types.TypeStrVisitor
+    ) -> str:
         """Return a string dump of the contents of the TypeInfo."""
-        if not str_conv:
-            str_conv = mypy.strconv.StrConv()
+
         base: str = ""
 
-        def type_str(typ: 'mypy.types.Type') -> str:
-            if type_str_conv:
-                return typ.accept(type_str_conv)
-            return str(typ)
+        def type_str(typ: mypy.types.Type) -> str:
+            return typ.accept(type_str_conv)
 
-        head = 'TypeInfo' + str_conv.format_id(self)
+        head = "TypeInfo" + str_conv.format_id(self)
         if self.bases:
-            base = 'Bases({})'.format(', '.join(type_str(base)
-                                                for base in self.bases))
-        mro = 'Mro({})'.format(', '.join(item.fullname + str_conv.format_id(item)
-                                         for item in self.mro))
+            base = f"Bases({', '.join(type_str(base) for base in self.bases)})"
+        mro = "Mro({})".format(
+            ", ".join(item.fullname + str_conv.format_id(item) for item in self.mro)
+        )
         names = []
         for name in sorted(self.names):
             description = name + str_conv.format_id(self.names[name].node)
             node = self.names[name].node
             if isinstance(node, Var) and node.type:
-                description += ' ({})'.format(type_str(node.type))
+                description += f" ({type_str(node.type)})"
             names.append(description)
-        items = [
-            'Name({})'.format(self.fullname),
-            base,
-            mro,
-            ('Names', names),
-        ]
+        items = [f"Name({self.fullname})", base, mro, ("Names", names)]
         if self.declared_metaclass:
-            items.append('DeclaredMetaclass({})'.format(type_str(self.declared_metaclass)))
+            items.append(f"DeclaredMetaclass({type_str(self.declared_metaclass)})")
         if self.metaclass_type:
-            items.append('MetaclassType({})'.format(type_str(self.metaclass_type)))
-        return mypy.strconv.dump_tagged(
-            items,
-            head,
-            str_conv=str_conv)
+            items.append(f"MetaclassType({type_str(self.metaclass_type)})")
+        return mypy.strconv.dump_tagged(items, head, str_conv=str_conv)
 
     def serialize(self) -> JsonDict:
         # NOTE: This is where all ClassDefs originate, so there shouldn't be duplicates.
-        data = {'.class': 'TypeInfo',
-                'module_name': self.module_name,
-                'fullname': self.fullname,
-                'names': self.names.serialize(self.fullname),
-                'defn': self.defn.serialize(),
-                'abstract_attributes': self.abstract_attributes,
-                'type_vars': self.type_vars,
-                'has_param_spec_type': self.has_param_spec_type,
-                'bases': [b.serialize() for b in self.bases],
-                'mro': [c.fullname for c in self.mro],
-                '_promote': None if self._promote is None else self._promote.serialize(),
-                'declared_metaclass': (None if self.declared_metaclass is None
-                                       else self.declared_metaclass.serialize()),
-                'metaclass_type':
-                    None if self.metaclass_type is None else self.metaclass_type.serialize(),
-                'tuple_type': None if self.tuple_type is None else self.tuple_type.serialize(),
-                'typeddict_type':
-                    None if self.typeddict_type is None else self.typeddict_type.serialize(),
-                'flags': get_flags(self, TypeInfo.FLAGS),
-                'metadata': self.metadata,
-                }
+        data = {
+            ".class": "TypeInfo",
+            "module_name": self.module_name,
+            "fullname": self.fullname,
+            "names": self.names.serialize(self.fullname),
+            "defn": self.defn.serialize(),
+            "abstract_attributes": self.abstract_attributes,
+            "type_vars": self.type_vars,
+            "has_param_spec_type": self.has_param_spec_type,
+            "bases": [b.serialize() for b in self.bases],
+            "mro": [c.fullname for c in self.mro],
+            "_promote": [p.serialize() for p in self._promote],
+            "alt_promote": None if self.alt_promote is None else self.alt_promote.serialize(),
+            "declared_metaclass": (
+                None if self.declared_metaclass is None else self.declared_metaclass.serialize()
+            ),
+            "metaclass_type": (
+                None if self.metaclass_type is None else self.metaclass_type.serialize()
+            ),
+            "tuple_type": None if self.tuple_type is None else self.tuple_type.serialize(),
+            "typeddict_type": (
+                None if self.typeddict_type is None else self.typeddict_type.serialize()
+            ),
+            "flags": get_flags(self, TypeInfo.FLAGS),
+            "metadata": self.metadata,
+            "slots": sorted(self.slots) if self.slots is not None else None,
+            "deletable_attributes": self.deletable_attributes,
+            "self_type": self.self_type.serialize() if self.self_type is not None else None,
+            "dataclass_transform_spec": (
+                self.dataclass_transform_spec.serialize()
+                if self.dataclass_transform_spec is not None
+                else None
+            ),
+            "deprecated": self.deprecated,
+        }
         return data
 
     @classmethod
-    def deserialize(cls, data: JsonDict) -> 'TypeInfo':
-        names = SymbolTable.deserialize(data['names'])
-        defn = ClassDef.deserialize(data['defn'])
-        module_name = data['module_name']
+    def deserialize(cls, data: JsonDict) -> TypeInfo:
+        names = SymbolTable.deserialize(data["names"])
+        defn = ClassDef.deserialize(data["defn"])
+        module_name = data["module_name"]
         ti = TypeInfo(names, defn, module_name)
-        ti._fullname = data['fullname']
-        # TODO: Is there a reason to reconstruct ti.subtypes?
-        ti.abstract_attributes = data['abstract_attributes']
-        ti.type_vars = data['type_vars']
-        ti.has_param_spec_type = data['has_param_spec_type']
-        ti.bases = [mypy.types.Instance.deserialize(b) for b in data['bases']]
-        ti._promote = (None if data['_promote'] is None
-                       else mypy.types.deserialize_type(data['_promote']))
-        ti.declared_metaclass = (None if data['declared_metaclass'] is None
-                                 else mypy.types.Instance.deserialize(data['declared_metaclass']))
-        ti.metaclass_type = (None if data['metaclass_type'] is None
-                             else mypy.types.Instance.deserialize(data['metaclass_type']))
+        ti._fullname = data["fullname"]
+        ti.abstract_attributes = [(attr[0], attr[1]) for attr in data["abstract_attributes"]]
+        ti.type_vars = data["type_vars"]
+        ti.has_param_spec_type = data["has_param_spec_type"]
+        ti.bases = [mypy.types.Instance.deserialize(b) for b in data["bases"]]
+        _promote = []
+        for p in data["_promote"]:
+            t = mypy.types.deserialize_type(p)
+            assert isinstance(t, mypy.types.ProperType)
+            _promote.append(t)
+        ti._promote = _promote
+        ti.alt_promote = (
+            None
+            if data["alt_promote"] is None
+            else mypy.types.Instance.deserialize(data["alt_promote"])
+        )
+        ti.declared_metaclass = (
+            None
+            if data["declared_metaclass"] is None
+            else mypy.types.Instance.deserialize(data["declared_metaclass"])
+        )
+        ti.metaclass_type = (
+            None
+            if data["metaclass_type"] is None
+            else mypy.types.Instance.deserialize(data["metaclass_type"])
+        )
         # NOTE: ti.mro will be set in the fixup phase based on these
         # names.  The reason we need to store the mro instead of just
         # recomputing it from base classes has to do with a subtle
@@ -2907,19 +3993,129 @@ class TypeInfo(SymbolNode):
         # way to detect that the mro has changed! Thus we need to make
         # sure to load the original mro so that once the class is
         # rechecked, it can tell that the mro has changed.
-        ti._mro_refs = data['mro']
-        ti.tuple_type = (None if data['tuple_type'] is None
-                         else mypy.types.TupleType.deserialize(data['tuple_type']))
-        ti.typeddict_type = (None if data['typeddict_type'] is None
-                            else mypy.types.TypedDictType.deserialize(data['typeddict_type']))
-        ti.metadata = data['metadata']
-        set_flags(ti, data['flags'])
+        ti._mro_refs = data["mro"]
+        ti.tuple_type = (
+            None
+            if data["tuple_type"] is None
+            else mypy.types.TupleType.deserialize(data["tuple_type"])
+        )
+        ti.typeddict_type = (
+            None
+            if data["typeddict_type"] is None
+            else mypy.types.TypedDictType.deserialize(data["typeddict_type"])
+        )
+        ti.metadata = data["metadata"]
+        ti.slots = set(data["slots"]) if data["slots"] is not None else None
+        ti.deletable_attributes = data["deletable_attributes"]
+        set_flags(ti, data["flags"])
+        st = data["self_type"]
+        ti.self_type = mypy.types.TypeVarType.deserialize(st) if st is not None else None
+        if data.get("dataclass_transform_spec") is not None:
+            ti.dataclass_transform_spec = DataclassTransformSpec.deserialize(
+                data["dataclass_transform_spec"]
+            )
+        ti.deprecated = data.get("deprecated")
+        return ti
+
+    def write(self, data: WriteBuffer) -> None:
+        write_tag(data, TYPE_INFO)
+        self.names.write(data, self.fullname)
+        self.defn.write(data)
+        write_str(data, self.module_name)
+        write_str(data, self.fullname)
+        write_str_list(data, [a for a, _ in self.abstract_attributes])
+        write_int_list(data, [s for _, s in self.abstract_attributes])
+        write_str_list(data, self.type_vars)
+        write_bool(data, self.has_param_spec_type)
+        mypy.types.write_type_list(data, self.bases)
+        write_str_list(data, [c.fullname for c in self.mro])
+        mypy.types.write_type_list(data, self._promote)
+        mypy.types.write_type_opt(data, self.alt_promote)
+        mypy.types.write_type_opt(data, self.declared_metaclass)
+        mypy.types.write_type_opt(data, self.metaclass_type)
+        mypy.types.write_type_opt(data, self.tuple_type)
+        mypy.types.write_type_opt(data, self.typeddict_type)
+        write_flags(data, self, TypeInfo.FLAGS)
+        write_json(data, self.metadata)
+        if self.slots is None:
+            write_tag(data, LITERAL_NONE)
+        else:
+            write_str_list(data, sorted(self.slots))
+        write_str_list(data, self.deletable_attributes)
+        mypy.types.write_type_opt(data, self.self_type)
+        if self.dataclass_transform_spec is None:
+            write_tag(data, LITERAL_NONE)
+        else:
+            self.dataclass_transform_spec.write(data)
+        write_str_opt(data, self.deprecated)
+        write_tag(data, END_TAG)
+
+    @classmethod
+    def read(cls, data: ReadBuffer) -> TypeInfo:
+        names = SymbolTable.read(data)
+        assert read_tag(data) == CLASS_DEF
+        defn = ClassDef.read(data)
+        module_name = read_str(data)
+        ti = TypeInfo(names, defn, module_name)
+        ti._fullname = read_str(data)
+        attrs = read_str_list(data)
+        statuses = read_int_list(data)
+        ti.abstract_attributes = list(zip(attrs, statuses))
+        ti.type_vars = read_str_list(data)
+        ti.has_param_spec_type = read_bool(data)
+        ti.bases = []
+        assert read_tag(data) == LIST_GEN
+        for _ in range(read_int_bare(data)):
+            assert read_tag(data) == mypy.types.INSTANCE
+            ti.bases.append(mypy.types.Instance.read(data))
+        # NOTE: ti.mro will be set in the fixup phase based on these
+        # names.  The reason we need to store the mro instead of just
+        # recomputing it from base classes has to do with a subtle
+        # point about fine-grained incremental: the cache files might
+        # not be loaded until after a class in the mro has changed its
+        # bases, which causes the mro to change. If we recomputed our
+        # mro, we would compute the *new* mro, which leaves us with no
+        # way to detect that the mro has changed! Thus, we need to make
+        # sure to load the original mro so that once the class is
+        # rechecked, it can tell that the mro has changed.
+        ti._mro_refs = read_str_list(data)
+        ti._promote = cast(list[mypy.types.ProperType], mypy.types.read_type_list(data))
+        if (tag := read_tag(data)) != LITERAL_NONE:
+            assert tag == mypy.types.INSTANCE
+            ti.alt_promote = mypy.types.Instance.read(data)
+        if (tag := read_tag(data)) != LITERAL_NONE:
+            assert tag == mypy.types.INSTANCE
+            ti.declared_metaclass = mypy.types.Instance.read(data)
+        if (tag := read_tag(data)) != LITERAL_NONE:
+            assert tag == mypy.types.INSTANCE
+            ti.metaclass_type = mypy.types.Instance.read(data)
+        if (tag := read_tag(data)) != LITERAL_NONE:
+            assert tag == mypy.types.TUPLE_TYPE
+            ti.tuple_type = mypy.types.TupleType.read(data)
+        if (tag := read_tag(data)) != LITERAL_NONE:
+            assert tag == mypy.types.TYPED_DICT_TYPE
+            ti.typeddict_type = mypy.types.TypedDictType.read(data)
+        read_flags(data, ti, TypeInfo.FLAGS)
+        ti.metadata = read_json(data)
+        tag = read_tag(data)
+        if tag != LITERAL_NONE:
+            assert tag == LIST_STR
+            ti.slots = {read_str_bare(data) for _ in range(read_int_bare(data))}
+        ti.deletable_attributes = read_str_list(data)
+        if (tag := read_tag(data)) != LITERAL_NONE:
+            assert tag == mypy.types.TYPE_VAR_TYPE
+            ti.self_type = mypy.types.TypeVarType.read(data)
+        tag = read_tag(data)
+        if tag != LITERAL_NONE:
+            assert tag == DT_SPEC
+            ti.dataclass_transform_spec = DataclassTransformSpec.read(data)
+        ti.deprecated = read_str_opt(data)
+        assert read_tag(data) == END_TAG
         return ti
 
 
 class FakeInfo(TypeInfo):
-
-    __slots__ = ('msg',)
+    __slots__ = ("msg",)
 
     # types.py defines a single instance of this class, called types.NOT_READY.
     # This instance is used as a temporary placeholder in the process of de-serialization
@@ -2944,16 +4140,17 @@ class FakeInfo(TypeInfo):
     def __init__(self, msg: str) -> None:
         self.msg = msg
 
-    def __getattribute__(self, attr: str) -> None:
+    def __getattribute__(self, attr: str) -> type:
         # Handle __class__ so that isinstance still works...
-        if attr == '__class__':
-            return object.__getattribute__(self, attr)
-        raise AssertionError(object.__getattribute__(self, 'msg'))
+        if attr == "__class__":
+            return object.__getattribute__(self, attr)  # type: ignore[no-any-return]
+        raise AssertionError(object.__getattribute__(self, "msg"))
 
 
 VAR_NO_INFO: Final[TypeInfo] = FakeInfo("Var is lacking info")
 CLASSDEF_NO_INFO: Final[TypeInfo] = FakeInfo("ClassDef is lacking info")
 FUNC_NO_INFO: Final[TypeInfo] = FakeInfo("FuncBase for non-methods lack info")
+MISSING_FALLBACK: Final = FakeInfo("fallback can't be filled out until semanal")
 
 
 class TypeAlias(SymbolNode):
@@ -2978,14 +4175,13 @@ class TypeAlias(SymbolNode):
     class-valued attributes. See SemanticAnalyzerPass2.check_and_set_up_type_alias
     for details.
 
-    Aliases can be generic. Currently, mypy uses unbound type variables for
-    generic aliases and identifies them by name. Essentially, type aliases
-    work as macros that expand textually. The definition and expansion rules are
-    following:
+    Aliases can be generic. We use bound type variables for generic aliases, similar
+    to classes. Essentially, type aliases work as macros that expand textually.
+    The definition and expansion rules are following:
 
         1. An alias targeting a generic class without explicit variables act as
-        the given class (this doesn't apply to Tuple and Callable, which are not proper
-        classes but special type constructors):
+        the given class (this doesn't apply to TypedDict, Tuple and Callable, which
+        are not proper classes but special type constructors):
 
             A = List
             AA = List[Any]
@@ -3026,35 +4222,58 @@ class TypeAlias(SymbolNode):
 
     Note: the fact that we support aliases like `A = List` means that the target
     type will be initially an instance type with wrong number of type arguments.
-    Such instances are all fixed in the third pass of semantic analyzis.
+    Such instances are all fixed either during or after main semantic analysis passes.
     We therefore store the difference between `List` and `List[Any]` rvalues (targets)
-    using the `no_args` flag. See also TypeAliasExpr.no_args.
+    using the `no_args` flag.
 
     Meaning of other fields:
 
-    target: The target type. For generic aliases contains unbound type variables
-        as nested types.
+    target: The target type. For generic aliases contains bound type variables
+        as nested types (currently TypeVar and ParamSpec are supported).
     _fullname: Qualified name of this type alias. This is used in particular
-        to track fine grained dependencies from aliases.
-    alias_tvars: Names of unbound type variables used to define this alias.
+        to track fine-grained dependencies from aliases.
+    module: Module where the alias was defined.
+    alias_tvars: Type variables used to define this alias.
     normalized: Used to distinguish between `A = List`, and `A = list`. Both
         are internally stored using `builtins.list` (because `typing.List` is
         itself an alias), while the second cannot be subscripted because of
         Python runtime limitation.
-    line and column: Line an column on the original alias definition.
+    line and column: Line and column on the original alias definition.
     eager: If True, immediately expand alias when referred to (useful for aliases
         within functions that can't be looked up from the symbol table)
     """
-    __slots__ = ('target', '_fullname', 'alias_tvars', 'no_args', 'normalized',
-                 'line', 'column', '_is_recursive', 'eager')
 
-    def __init__(self, target: 'mypy.types.Type', fullname: str, line: int, column: int,
-                 *,
-                 alias_tvars: Optional[List[str]] = None,
-                 no_args: bool = False,
-                 normalized: bool = False,
-                 eager: bool = False) -> None:
+    __slots__ = (
+        "target",
+        "_fullname",
+        "module",
+        "alias_tvars",
+        "no_args",
+        "normalized",
+        "_is_recursive",
+        "eager",
+        "tvar_tuple_index",
+        "python_3_12_type_alias",
+    )
+
+    __match_args__ = ("name", "target", "alias_tvars", "no_args")
+
+    def __init__(
+        self,
+        target: mypy.types.Type,
+        fullname: str,
+        module: str,
+        line: int,
+        column: int,
+        *,
+        alias_tvars: list[mypy.types.TypeVarLikeType] | None = None,
+        no_args: bool = False,
+        normalized: bool = False,
+        eager: bool = False,
+        python_3_12_type_alias: bool = False,
+    ) -> None:
         self._fullname = fullname
+        self.module = module
         self.target = target
         if alias_tvars is None:
             alias_tvars = []
@@ -3063,46 +4282,140 @@ class TypeAlias(SymbolNode):
         self.normalized = normalized
         # This attribute is manipulated by TypeAliasType. If non-None,
         # it is the cached value.
-        self._is_recursive: Optional[bool] = None
+        self._is_recursive: bool | None = None
         self.eager = eager
+        self.python_3_12_type_alias = python_3_12_type_alias
+        self.tvar_tuple_index = None
+        for i, t in enumerate(alias_tvars):
+            if isinstance(t, mypy.types.TypeVarTupleType):
+                self.tvar_tuple_index = i
         super().__init__(line, column)
+
+    @classmethod
+    def from_tuple_type(cls, info: TypeInfo) -> TypeAlias:
+        """Generate an alias to the tuple type described by a given TypeInfo.
+
+        NOTE: this doesn't set type alias type variables (for generic tuple types),
+        they must be set by the caller (when fully analyzed).
+        """
+        assert info.tuple_type
+        # TODO: is it possible to refactor this to set the correct type vars here?
+        return TypeAlias(
+            info.tuple_type.copy_modified(
+                # Create an Instance similar to fill_typevars().
+                fallback=mypy.types.Instance(
+                    info, mypy.types.type_vars_as_args(info.defn.type_vars)
+                )
+            ),
+            info.fullname,
+            info.module_name,
+            info.line,
+            info.column,
+        )
+
+    @classmethod
+    def from_typeddict_type(cls, info: TypeInfo) -> TypeAlias:
+        """Generate an alias to the TypedDict type described by a given TypeInfo.
+
+        NOTE: this doesn't set type alias type variables (for generic TypedDicts),
+        they must be set by the caller (when fully analyzed).
+        """
+        assert info.typeddict_type
+        # TODO: is it possible to refactor this to set the correct type vars here?
+        return TypeAlias(
+            info.typeddict_type.copy_modified(
+                # Create an Instance similar to fill_typevars().
+                fallback=mypy.types.Instance(
+                    info, mypy.types.type_vars_as_args(info.defn.type_vars)
+                )
+            ),
+            info.fullname,
+            info.module_name,
+            info.line,
+            info.column,
+        )
 
     @property
     def name(self) -> str:
-        return self._fullname.split('.')[-1]
+        return self._fullname.split(".")[-1]
 
     @property
     def fullname(self) -> str:
         return self._fullname
 
-    def serialize(self) -> JsonDict:
-        data: JsonDict = {
-            ".class": "TypeAlias",
-            "fullname": self._fullname,
-            "target": self.target.serialize(),
-            "alias_tvars": self.alias_tvars,
-            "no_args": self.no_args,
-            "normalized": self.normalized,
-            "line": self.line,
-            "column": self.column,
-        }
-        return data
+    @property
+    def has_param_spec_type(self) -> bool:
+        return any(isinstance(v, mypy.types.ParamSpecType) for v in self.alias_tvars)
 
     def accept(self, visitor: NodeVisitor[T]) -> T:
         return visitor.visit_type_alias(self)
 
+    def serialize(self) -> JsonDict:
+        data: JsonDict = {
+            ".class": "TypeAlias",
+            "fullname": self._fullname,
+            "module": self.module,
+            "target": self.target.serialize(),
+            "alias_tvars": [v.serialize() for v in self.alias_tvars],
+            "no_args": self.no_args,
+            "normalized": self.normalized,
+            "python_3_12_type_alias": self.python_3_12_type_alias,
+        }
+        return data
+
     @classmethod
-    def deserialize(cls, data: JsonDict) -> 'TypeAlias':
-        assert data['.class'] == 'TypeAlias'
-        fullname = data['fullname']
-        alias_tvars = data['alias_tvars']
-        target = mypy.types.deserialize_type(data['target'])
-        no_args = data['no_args']
-        normalized = data['normalized']
-        line = data['line']
-        column = data['column']
-        return cls(target, fullname, line, column, alias_tvars=alias_tvars,
-                   no_args=no_args, normalized=normalized)
+    def deserialize(cls, data: JsonDict) -> TypeAlias:
+        assert data[".class"] == "TypeAlias"
+        fullname = data["fullname"]
+        module = data["module"]
+        alias_tvars = [mypy.types.deserialize_type(v) for v in data["alias_tvars"]]
+        assert all(isinstance(t, mypy.types.TypeVarLikeType) for t in alias_tvars)
+        target = mypy.types.deserialize_type(data["target"])
+        no_args = data["no_args"]
+        normalized = data["normalized"]
+        python_3_12_type_alias = data["python_3_12_type_alias"]
+        return cls(
+            target,
+            fullname,
+            module,
+            -1,
+            -1,
+            alias_tvars=cast(list[mypy.types.TypeVarLikeType], alias_tvars),
+            no_args=no_args,
+            normalized=normalized,
+            python_3_12_type_alias=python_3_12_type_alias,
+        )
+
+    def write(self, data: WriteBuffer) -> None:
+        write_tag(data, TYPE_ALIAS)
+        write_str(data, self._fullname)
+        write_str(data, self.module)
+        self.target.write(data)
+        mypy.types.write_type_list(data, self.alias_tvars)
+        write_bool(data, self.no_args)
+        write_bool(data, self.normalized)
+        write_bool(data, self.python_3_12_type_alias)
+        write_tag(data, END_TAG)
+
+    @classmethod
+    def read(cls, data: ReadBuffer) -> TypeAlias:
+        fullname = read_str(data)
+        module = read_str(data)
+        target = mypy.types.read_type(data)
+        alias_tvars = mypy.types.read_type_var_likes(data)
+        ret = TypeAlias(
+            target,
+            fullname,
+            module,
+            -1,
+            -1,
+            alias_tvars=alias_tvars,
+            no_args=read_bool(data),
+            normalized=read_bool(data),
+            python_3_12_type_alias=read_bool(data),
+        )
+        assert read_tag(data) == END_TAG
+        return ret
 
 
 class PlaceholderNode(SymbolNode):
@@ -3141,7 +4454,7 @@ class PlaceholderNode(SymbolNode):
 
     Attributes:
 
-      fullname: Full name of of the PlaceholderNode.
+      fullname: Full name of the PlaceholderNode.
       node: AST node that contains the definition that caused this to
           be created. This is useful for tracking order of incomplete definitions
           and for debugging.
@@ -3154,10 +4467,11 @@ class PlaceholderNode(SymbolNode):
     something that can support general recursive types.
     """
 
-    __slots__ = ('_fullname', 'node', 'line', 'becomes_typeinfo')
+    __slots__ = ("_fullname", "node", "becomes_typeinfo")
 
-    def __init__(self, fullname: str, node: Node, line: int, *,
-                 becomes_typeinfo: bool = False) -> None:
+    def __init__(
+        self, fullname: str, node: Node, line: int, *, becomes_typeinfo: bool = False
+    ) -> None:
         self._fullname = fullname
         self.node = node
         self.becomes_typeinfo = becomes_typeinfo
@@ -3165,7 +4479,7 @@ class PlaceholderNode(SymbolNode):
 
     @property
     def name(self) -> str:
-        return self._fullname.split('.')[-1]
+        return self._fullname.split(".")[-1]
 
     @property
     def fullname(self) -> str:
@@ -3238,43 +4552,46 @@ class SymbolTableNode:
     are shared by all node kinds.
     """
 
-    __slots__ = ('kind',
-                 'node',
-                 'module_public',
-                 'module_hidden',
-                 'cross_ref',
-                 'implicit',
-                 'plugin_generated',
-                 'no_serialize',
-                 )
+    __slots__ = (
+        "kind",
+        "node",
+        "module_public",
+        "module_hidden",
+        "cross_ref",
+        "implicit",
+        "plugin_generated",
+        "no_serialize",
+    )
 
-    def __init__(self,
-                 kind: int,
-                 node: Optional[SymbolNode],
-                 module_public: bool = True,
-                 implicit: bool = False,
-                 module_hidden: bool = False,
-                 *,
-                 plugin_generated: bool = False,
-                 no_serialize: bool = False) -> None:
+    def __init__(
+        self,
+        kind: int,
+        node: SymbolNode | None,
+        module_public: bool = True,
+        implicit: bool = False,
+        module_hidden: bool = False,
+        *,
+        plugin_generated: bool = False,
+        no_serialize: bool = False,
+    ) -> None:
         self.kind = kind
         self.node = node
         self.module_public = module_public
         self.implicit = implicit
         self.module_hidden = module_hidden
-        self.cross_ref: Optional[str] = None
+        self.cross_ref: str | None = None
         self.plugin_generated = plugin_generated
         self.no_serialize = no_serialize
 
     @property
-    def fullname(self) -> Optional[str]:
+    def fullname(self) -> str | None:
         if self.node is not None:
             return self.node.fullname
         else:
             return None
 
     @property
-    def type(self) -> 'Optional[mypy.types.Type]':
+    def type(self) -> mypy.types.Type | None:
         node = self.node
         if isinstance(node, (Var, SYMBOL_FUNCBASE_TYPES)) and node.type is not None:
             return node.type
@@ -3283,22 +4600,22 @@ class SymbolTableNode:
         else:
             return None
 
-    def copy(self) -> 'SymbolTableNode':
-        new = SymbolTableNode(self.kind,
-                              self.node,
-                              self.module_public,
-                              self.implicit,
-                              self.module_hidden)
+    def copy(self) -> SymbolTableNode:
+        new = SymbolTableNode(
+            self.kind, self.node, self.module_public, self.implicit, self.module_hidden
+        )
         new.cross_ref = self.cross_ref
         return new
 
     def __str__(self) -> str:
-        s = '{}/{}'.format(node_kinds[self.kind], short_type(self.node))
+        s = f"{node_kinds[self.kind]}/{short_type(self.node)}"
         if isinstance(self.node, SymbolNode):
-            s += ' ({})'.format(self.node.fullname)
+            s += f" ({self.node.fullname})"
         # Include declared type of variables and functions.
         if self.type is not None:
-            s += ' : {}'.format(self.type)
+            s += f" : {self.type}"
+        if self.cross_ref:
+            s += f" cross_ref:{self.cross_ref}"
         return s
 
     def serialize(self, prefix: str, name: str) -> JsonDict:
@@ -3308,60 +4625,105 @@ class SymbolTableNode:
           prefix: full name of the containing module or class; or None
           name: name of this object relative to the containing object
         """
-        data: JsonDict = {
-            ".class": "SymbolTableNode",
-            "kind": node_kinds[self.kind],
-        }
+        data: JsonDict = {".class": "SymbolTableNode", "kind": node_kinds[self.kind]}
         if self.module_hidden:
-            data['module_hidden'] = True
+            data["module_hidden"] = True
         if not self.module_public:
-            data['module_public'] = False
+            data["module_public"] = False
         if self.implicit:
-            data['implicit'] = True
+            data["implicit"] = True
         if self.plugin_generated:
-            data['plugin_generated'] = True
+            data["plugin_generated"] = True
         if isinstance(self.node, MypyFile):
-            data['cross_ref'] = self.node.fullname
+            data["cross_ref"] = self.node.fullname
         else:
-            assert self.node is not None, '%s:%s' % (prefix, name)
+            assert self.node is not None, f"{prefix}:{name}"
             if prefix is not None:
                 fullname = self.node.fullname
-                if (fullname is not None and '.' in fullname
-                        and fullname != prefix + '.' + name
-                        and not (isinstance(self.node, Var)
-                                 and self.node.from_module_getattr)):
-                    assert not isinstance(self.node, PlaceholderNode), (
-                        'Definition of {} is unexpectedly incomplete'.format(fullname)
-                    )
-                    data['cross_ref'] = fullname
+                if (
+                    "." in fullname
+                    and fullname != prefix + "." + name
+                    and not (isinstance(self.node, Var) and self.node.from_module_getattr)
+                ):
+                    assert not isinstance(
+                        self.node, PlaceholderNode
+                    ), f"Definition of {fullname} is unexpectedly incomplete"
+                    data["cross_ref"] = fullname
                     return data
-            data['node'] = self.node.serialize()
+            data["node"] = self.node.serialize()
         return data
 
     @classmethod
-    def deserialize(cls, data: JsonDict) -> 'SymbolTableNode':
-        assert data['.class'] == 'SymbolTableNode'
-        kind = inverse_node_kinds[data['kind']]
-        if 'cross_ref' in data:
+    def deserialize(cls, data: JsonDict) -> SymbolTableNode:
+        assert data[".class"] == "SymbolTableNode"
+        kind = inverse_node_kinds[data["kind"]]
+        if "cross_ref" in data:
             # This will be fixed up later.
             stnode = SymbolTableNode(kind, None)
-            stnode.cross_ref = data['cross_ref']
+            stnode.cross_ref = data["cross_ref"]
         else:
-            assert 'node' in data, data
-            node = SymbolNode.deserialize(data['node'])
+            assert "node" in data, data
+            node = SymbolNode.deserialize(data["node"])
             stnode = SymbolTableNode(kind, node)
-        if 'module_hidden' in data:
-            stnode.module_hidden = data['module_hidden']
-        if 'module_public' in data:
-            stnode.module_public = data['module_public']
-        if 'implicit' in data:
-            stnode.implicit = data['implicit']
-        if 'plugin_generated' in data:
-            stnode.plugin_generated = data['plugin_generated']
+        if "module_hidden" in data:
+            stnode.module_hidden = data["module_hidden"]
+        if "module_public" in data:
+            stnode.module_public = data["module_public"]
+        if "implicit" in data:
+            stnode.implicit = data["implicit"]
+        if "plugin_generated" in data:
+            stnode.plugin_generated = data["plugin_generated"]
         return stnode
 
+    def write(self, data: WriteBuffer, prefix: str, name: str) -> None:
+        write_tag(data, SYMBOL_TABLE_NODE)
+        write_int(data, self.kind)
+        write_bool(data, self.module_hidden)
+        write_bool(data, self.module_public)
+        write_bool(data, self.implicit)
+        write_bool(data, self.plugin_generated)
 
-class SymbolTable(Dict[str, SymbolTableNode]):
+        cross_ref = None
+        if isinstance(self.node, MypyFile):
+            cross_ref = self.node.fullname
+        else:
+            assert self.node is not None, f"{prefix}:{name}"
+            if prefix is not None:
+                fullname = self.node.fullname
+                if (
+                    "." in fullname
+                    and fullname != prefix + "." + name
+                    and not (isinstance(self.node, Var) and self.node.from_module_getattr)
+                ):
+                    assert not isinstance(
+                        self.node, PlaceholderNode
+                    ), f"Definition of {fullname} is unexpectedly incomplete"
+                    cross_ref = fullname
+
+        write_str_opt(data, cross_ref)
+        if cross_ref is None:
+            assert self.node is not None
+            self.node.write(data)
+        write_tag(data, END_TAG)
+
+    @classmethod
+    def read(cls, data: ReadBuffer) -> SymbolTableNode:
+        assert read_tag(data) == SYMBOL_TABLE_NODE
+        sym = SymbolTableNode(read_int(data), None)
+        sym.module_hidden = read_bool(data)
+        sym.module_public = read_bool(data)
+        sym.implicit = read_bool(data)
+        sym.plugin_generated = read_bool(data)
+        cross_ref = read_str_opt(data)
+        if cross_ref is None:
+            sym.node = read_symbol(data)
+        else:
+            sym.cross_ref = cross_ref
+        assert read_tag(data) == END_TAG
+        return sym
+
+
+class SymbolTable(dict[str, SymbolTableNode]):
     """Static representation of a namespace dictionary.
 
     This is used for module, class and function namespaces.
@@ -3370,24 +4732,25 @@ class SymbolTable(Dict[str, SymbolTableNode]):
     __slots__ = ()
 
     def __str__(self) -> str:
-        a: List[str] = []
+        a: list[str] = []
         for key, value in self.items():
             # Filter out the implicit import of builtins.
             if isinstance(value, SymbolTableNode):
-                if (value.fullname != 'builtins' and
-                        (value.fullname or '').split('.')[-1] not in
-                        implicit_module_attrs):
-                    a.append('  ' + str(key) + ' : ' + str(value))
+                if (
+                    value.fullname != "builtins"
+                    and (value.fullname or "").split(".")[-1] not in implicit_module_attrs
+                ):
+                    a.append("  " + str(key) + " : " + str(value))
             else:
-                a.append('  <invalid item>')
+                # Used in debugging:
+                a.append("  <invalid item>")  # type: ignore[unreachable]
         a = sorted(a)
-        a.insert(0, 'SymbolTable(')
-        a[-1] += ')'
-        return '\n'.join(a)
+        a.insert(0, "SymbolTable(")
+        a[-1] += ")"
+        return "\n".join(a)
 
-    def copy(self) -> 'SymbolTable':
-        return SymbolTable([(key, node.copy())
-                            for key, node in self.items()])
+    def copy(self) -> SymbolTable:
+        return SymbolTable([(key, node.copy()) for key, node in self.items()])
 
     def serialize(self, fullname: str) -> JsonDict:
         data: JsonDict = {".class": "SymbolTable"}
@@ -3396,56 +4759,169 @@ class SymbolTable(Dict[str, SymbolTableNode]):
             # module that gets added to every module by
             # SemanticAnalyzerPass2.visit_file(), but it shouldn't be
             # accessed by users of the module.
-            if key == '__builtins__' or value.no_serialize:
+            if key == "__builtins__" or value.no_serialize:
                 continue
             data[key] = value.serialize(fullname, key)
         return data
 
     @classmethod
-    def deserialize(cls, data: JsonDict) -> 'SymbolTable':
-        assert data['.class'] == 'SymbolTable'
+    def deserialize(cls, data: JsonDict) -> SymbolTable:
+        assert data[".class"] == "SymbolTable"
         st = SymbolTable()
         for key, value in data.items():
-            if key != '.class':
+            if key != ".class":
                 st[key] = SymbolTableNode.deserialize(value)
         return st
 
+    def write(self, data: WriteBuffer, fullname: str) -> None:
+        size = 0
+        for key, value in self.items():
+            # Skip __builtins__: it's a reference to the builtins
+            # module that gets added to every module by
+            # SemanticAnalyzerPass2.visit_file(), but it shouldn't be
+            # accessed by users of the module.
+            if key == "__builtins__" or value.no_serialize:
+                continue
+            size += 1
+        # We intentionally tag SymbolTable as a simple dictionary str -> SymbolTableNode.
+        write_tag(data, DICT_STR_GEN)
+        write_int_bare(data, size)
+        for key in sorted(self):
+            value = self[key]
+            if key == "__builtins__" or value.no_serialize:
+                continue
+            write_str_bare(data, key)
+            value.write(data, fullname, key)
 
-def get_flags(node: Node, names: List[str]) -> List[str]:
+    @classmethod
+    def read(cls, data: ReadBuffer) -> SymbolTable:
+        assert read_tag(data) == DICT_STR_GEN
+        size = read_int_bare(data)
+        return SymbolTable(
+            [(read_str_bare(data), SymbolTableNode.read(data)) for _ in range(size)]
+        )
+
+
+class DataclassTransformSpec:
+    """Specifies how a dataclass-like transform should be applied. The fields here are based on the
+    parameters accepted by `typing.dataclass_transform`."""
+
+    __slots__ = (
+        "eq_default",
+        "order_default",
+        "kw_only_default",
+        "frozen_default",
+        "field_specifiers",
+    )
+
+    def __init__(
+        self,
+        *,
+        eq_default: bool | None = None,
+        order_default: bool | None = None,
+        kw_only_default: bool | None = None,
+        field_specifiers: tuple[str, ...] | None = None,
+        # Specified outside of PEP 681:
+        # frozen_default was added to CPythonin https://github.com/python/cpython/pull/99958 citing
+        # positive discussion in typing-sig
+        frozen_default: bool | None = None,
+    ) -> None:
+        self.eq_default = eq_default if eq_default is not None else True
+        self.order_default = order_default if order_default is not None else False
+        self.kw_only_default = kw_only_default if kw_only_default is not None else False
+        self.frozen_default = frozen_default if frozen_default is not None else False
+        self.field_specifiers = field_specifiers if field_specifiers is not None else ()
+
+    def serialize(self) -> JsonDict:
+        return {
+            "eq_default": self.eq_default,
+            "order_default": self.order_default,
+            "kw_only_default": self.kw_only_default,
+            "frozen_default": self.frozen_default,
+            "field_specifiers": list(self.field_specifiers),
+        }
+
+    @classmethod
+    def deserialize(cls, data: JsonDict) -> DataclassTransformSpec:
+        return DataclassTransformSpec(
+            eq_default=data.get("eq_default"),
+            order_default=data.get("order_default"),
+            kw_only_default=data.get("kw_only_default"),
+            frozen_default=data.get("frozen_default"),
+            field_specifiers=tuple(data.get("field_specifiers", [])),
+        )
+
+    def write(self, data: WriteBuffer) -> None:
+        write_tag(data, DT_SPEC)
+        write_bool(data, self.eq_default)
+        write_bool(data, self.order_default)
+        write_bool(data, self.kw_only_default)
+        write_bool(data, self.frozen_default)
+        write_str_list(data, self.field_specifiers)
+        write_tag(data, END_TAG)
+
+    @classmethod
+    def read(cls, data: ReadBuffer) -> DataclassTransformSpec:
+        ret = DataclassTransformSpec(
+            eq_default=read_bool(data),
+            order_default=read_bool(data),
+            kw_only_default=read_bool(data),
+            frozen_default=read_bool(data),
+            field_specifiers=tuple(read_str_list(data)),
+        )
+        assert read_tag(data) == END_TAG
+        return ret
+
+
+def get_flags(node: Node, names: list[str]) -> list[str]:
     return [name for name in names if getattr(node, name)]
 
 
-def set_flags(node: Node, flags: List[str]) -> None:
+def set_flags(node: Node, flags: list[str]) -> None:
     for name in flags:
         setattr(node, name, True)
 
 
-def get_member_expr_fullname(expr: MemberExpr) -> Optional[str]:
+def write_flags(data: WriteBuffer, node: SymbolNode, flags: list[str]) -> None:
+    for flag in flags:
+        write_bool(data, getattr(node, flag))
+
+
+def read_flags(data: ReadBuffer, node: SymbolNode, flags: list[str]) -> None:
+    for flag in flags:
+        if read_bool(data):
+            setattr(node, flag, True)
+
+
+def get_member_expr_fullname(expr: MemberExpr) -> str | None:
     """Return the qualified name representation of a member expression.
 
     Return a string of form foo.bar, foo.bar.baz, or similar, or None if the
     argument cannot be represented in this form.
     """
-    initial: Optional[str] = None
+    initial: str | None = None
     if isinstance(expr.expr, NameExpr):
         initial = expr.expr.name
     elif isinstance(expr.expr, MemberExpr):
         initial = get_member_expr_fullname(expr.expr)
-    else:
+    if initial is None:
         return None
-    return '{}.{}'.format(initial, expr.name)
+    return f"{initial}.{expr.name}"
 
 
 deserialize_map: Final = {
     key: obj.deserialize
     for key, obj in globals().items()
     if type(obj) is not FakeInfo
-    and isinstance(obj, type) and issubclass(obj, SymbolNode) and obj is not SymbolNode
+    and isinstance(obj, type)
+    and issubclass(obj, SymbolNode)
+    and obj is not SymbolNode
 }
 
 
 def check_arg_kinds(
-        arg_kinds: List[ArgKind], nodes: List[T], fail: Callable[[str, T], None]) -> None:
+    arg_kinds: list[ArgKind], nodes: list[T], fail: Callable[[str, T], None]
+) -> None:
     is_var_arg = False
     is_kw_arg = False
     seen_named = False
@@ -3453,9 +4929,10 @@ def check_arg_kinds(
     for kind, node in zip(arg_kinds, nodes):
         if kind == ARG_POS:
             if is_var_arg or is_kw_arg or seen_named or seen_opt:
-                fail("Required positional args may not appear "
-                     "after default, named or var args",
-                     node)
+                fail(
+                    "Required positional args may not appear after default, named or var args",
+                    node,
+                )
                 break
         elif kind == ARG_OPT:
             if is_var_arg or is_kw_arg or seen_named:
@@ -3479,12 +4956,16 @@ def check_arg_kinds(
             is_kw_arg = True
 
 
-def check_arg_names(names: Sequence[Optional[str]], nodes: List[T], fail: Callable[[str, T], None],
-                    description: str = 'function definition') -> None:
-    seen_names: Set[Optional[str]] = set()
+def check_arg_names(
+    names: Sequence[str | None],
+    nodes: list[T],
+    fail: Callable[[str, T], None],
+    description: str = "function definition",
+) -> None:
+    seen_names: set[str | None] = set()
     for name, node in zip(names, nodes):
         if name is not None and name in seen_names:
-            fail('Duplicate argument "{}" in {}'.format(name, description), node)
+            fail(f'Duplicate argument "{name}" in {description}', node)
             break
         seen_names.add(name)
 
@@ -3496,14 +4977,21 @@ def is_class_var(expr: NameExpr) -> bool:
     return False
 
 
-def is_final_node(node: Optional[SymbolNode]) -> bool:
+def is_final_node(node: SymbolNode | None) -> bool:
     """Check whether `node` corresponds to a final attribute."""
     return isinstance(node, (Var, FuncDef, OverloadedFuncDef, Decorator)) and node.is_final
 
 
-def local_definitions(names: SymbolTable,
-                      name_prefix: str,
-                      info: Optional[TypeInfo] = None) -> Iterator[Definition]:
+def get_func_def(typ: mypy.types.CallableType) -> SymbolNode | None:
+    definition = typ.definition
+    if isinstance(definition, Decorator):
+        definition = definition.func
+    return definition
+
+
+def local_definitions(
+    names: SymbolTable, name_prefix: str, info: TypeInfo | None = None
+) -> Iterator[Definition]:
     """Iterate over local definitions (not imported) in a symbol table.
 
     Recursively iterate over class members and nested classes.
@@ -3511,12 +4999,61 @@ def local_definitions(names: SymbolTable,
     # TODO: What should the name be? Or maybe remove it?
     for name, symnode in names.items():
         shortname = name
-        if '-redef' in name:
+        if "-redef" in name:
             # Restore original name from mangled name of multiply defined function
-            shortname = name.split('-redef')[0]
-        fullname = name_prefix + '.' + shortname
+            shortname = name.split("-redef")[0]
+        fullname = name_prefix + "." + shortname
         node = symnode.node
         if node and node.fullname == fullname:
             yield fullname, symnode, info
             if isinstance(node, TypeInfo):
                 yield from local_definitions(node.names, fullname, node)
+
+
+# See docstring for mypy/cache.py for reserved tag ranges.
+MYPY_FILE: Final[Tag] = 50
+OVERLOADED_FUNC_DEF: Final[Tag] = 51
+FUNC_DEF: Final[Tag] = 52
+DECORATOR: Final[Tag] = 53
+VAR: Final[Tag] = 54
+TYPE_VAR_EXPR: Final[Tag] = 55
+PARAM_SPEC_EXPR: Final[Tag] = 56
+TYPE_VAR_TUPLE_EXPR: Final[Tag] = 57
+TYPE_INFO: Final[Tag] = 58
+TYPE_ALIAS: Final[Tag] = 59
+CLASS_DEF: Final[Tag] = 60
+SYMBOL_TABLE_NODE: Final[Tag] = 61
+
+
+def read_symbol(data: ReadBuffer) -> SymbolNode:
+    tag = read_tag(data)
+    # The branches here are ordered manually by type "popularity".
+    if tag == VAR:
+        return Var.read(data)
+    if tag == FUNC_DEF:
+        return FuncDef.read(data)
+    if tag == DECORATOR:
+        return Decorator.read(data)
+    if tag == TYPE_INFO:
+        return TypeInfo.read(data)
+    if tag == OVERLOADED_FUNC_DEF:
+        return OverloadedFuncDef.read(data)
+    if tag == TYPE_VAR_EXPR:
+        return TypeVarExpr.read(data)
+    if tag == TYPE_ALIAS:
+        return TypeAlias.read(data)
+    if tag == PARAM_SPEC_EXPR:
+        return ParamSpecExpr.read(data)
+    if tag == TYPE_VAR_TUPLE_EXPR:
+        return TypeVarTupleExpr.read(data)
+    assert False, f"Unknown symbol tag {tag}"
+
+
+def read_overload_part(data: ReadBuffer, tag: Tag | None = None) -> OverloadPart:
+    if tag is None:
+        tag = read_tag(data)
+    if tag == DECORATOR:
+        return Decorator.read(data)
+    if tag == FUNC_DEF:
+        return FuncDef.read(data)
+    assert False, f"Invalid tag for an OverloadPart {tag}"
